@@ -150,7 +150,7 @@ class RadianceSubpixelStabilizer:
             # The peak and its four neighbours (wrapped), read back in one go.
             ys = torch.stack([(py - 1) % H, (py + 1) % H, py, py, py], dim=1)
             xs = torch.stack([px, px, px, (px - 1) % W, (px + 1) % W], dim=1)
-            vals = r[torch.arange(n, device=device).unsqueeze(1), ys, xs].double().cpu().tolist()
+            vals = r[torch.arange(n, device=device).unsqueeze(1), ys, xs].cpu().double().tolist()
             pys, pxs = py.cpu().tolist(), px.cpu().tolist()
             del r
 

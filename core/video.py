@@ -834,6 +834,14 @@ def decode(
             + (f"\nffmpeg said: {tail}" if tail else "")
         )
 
+    if 0 < written < expected and "partial file" in stderr:
+        # A cut-off file whose index comes first ("faststart", web-optimised) still opens, and ffmpeg exits 0.
+        raise VideoTruncatedError(
+            f"{os.path.basename(path)} is cut off: {written} of {expected} frame(s) could be read. "
+            "Copy or export it again."
+            + (f"\nffmpeg said: {tail}" if tail else "")
+        )
+
     if out is None:
         return np.stack(overflow, axis=0), info
     if overflow:

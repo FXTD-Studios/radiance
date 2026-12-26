@@ -5,7 +5,6 @@ import importlib.util
 import logging
 import sys
 from typing import Iterable, Optional, Sequence, Tuple
-import subprocess
 import json
 
 import os

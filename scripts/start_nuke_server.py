@@ -117,77 +117,7 @@ def _first_frame_path(filepath, first_frame):
 #                       COMMAND SANDBOX (Security)
 # ═══════════════════════════════════════════════════════════════════════════════
 
-# Dangerous patterns that must never appear in incoming commands
-_BLOCKED_PATTERNS = [
-    "import os",
-    "import sys",
-    "import subprocess",
-    "import shutil",
-    "import socket",
-    "import http",
-    "import urllib",
-    "__import__",
-    "__builtins__",
-    "__class__",
-    "__subclasses__",
-    "getattr(",
-    "setattr(",
-    "delattr(",
-    "os.system",
-    "os.popen",
-    "os.exec",
-    "os.remove",
-    "os.unlink",
-    "os.rmdir",
-    "os.makedirs",
-    "os.rename",
-    "subprocess.",
-    "shutil.rmtree",
-    "shutil.move",
-    "open(",
-    "file(",
-    "compile(",
-    "globals()[",
-    "locals()[",
-    "eval(",
-    "exec(",  # Prevent nested eval/exec
-]
-
-# Allowed top-level module names (Nuke API + standard safe modules)
-_ALLOWED_IMPORTS = {"nuke", "nukescripts", "json", "math", "random"}
 _ALLOWED_STRUCTURED_ACTIONS = {"ping", "set_frame", "get_info", "load_exr"}
-
-
-def _validate_command(command):
-    """
-    Validate a command against the security blocklist.
-
-    Returns (is_safe: bool, reason: str).
-    Commands containing dangerous system-access patterns are rejected.
-    Only Nuke API and safe modules are allowed.
-    """
-    cmd_lower = command.lower()
-
-    # Check blocklist
-    for pattern in _BLOCKED_PATTERNS:
-        if pattern.lower() in cmd_lower:
-            return False, f"Blocked pattern: '{pattern}'"
-
-    # Check imports — only allow safe modules
-    import re
-
-    for match in re.finditer(r"import\s+(\w+)", command):
-        module = match.group(1)
-        if module not in _ALLOWED_IMPORTS:
-            return False, f"Blocked import: '{module}'"
-
-    # Check "from X import" patterns
-    for match in re.finditer(r"from\s+(\w+)", command):
-        module = match.group(1)
-        if module not in _ALLOWED_IMPORTS:
-            return False, f"Blocked from-import: '{module}'"
-
-    return True, "OK"
 
 
 def _parse_structured_command(command):
@@ -405,16 +335,6 @@ def handle_client(conn):
             return
 
         if command:
-            structured_payload = _parse_structured_command(command)
-            if structured_payload is None:
-                # ── Security: Validate raw Python before execution ──
-                is_safe, reason = _validate_command(command)
-                if not is_safe:
-                    msg = f"ERROR: Command rejected by security sandbox — {reason}"
-                    print(f"[Radiance Security] {msg}")
-                    conn.sendall((msg + RADIANCE_END).encode("utf-8"))
-                    return
-
             # Execute in main thread and capture result
             result_box = [None]
             error_box = [None]

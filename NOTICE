@@ -8,7 +8,9 @@ releases remain available under that licence.
 This product includes software developed by third parties:
 
 - RUDRA (FXTD Studios), Apache License 2.0. Portions of model/rudra_*.py and
-  nodes/hdr/rudra_*.py are ported from it.
+  nodes/hdr/rudra_*.py are ported from it, all from versions published under
+  the Apache License 2.0 (up to 15 December 2026, commit c70b2b9). RUDRA is
+  AGPL-3.0-only from 16 December 2026; no code from those versions is included.
 - OpenColorIO (WebAssembly build), BSD-3-Clause. Copyright Contributors to the
   OpenColorIO Project. See js/vendor/ocio/THIRD_PARTY_NOTICES.md.
 - Naga (wgpu project), MIT OR Apache-2.0. See js/vendor/ocio/THIRD_PARTY_NOTICES.md.

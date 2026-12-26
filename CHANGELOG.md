@@ -2,17 +2,74 @@
 
 All notable changes to FXTD Radiance will be documented in this file.
 
-## [4.1.0] - Unreleased (in development, branch version-4-Beta)
+## [4.1.0] - 2026-12-26
 
 4.1 is where new features go since 4.0.0 (released 21 Nov 2026, branch `release/4.0`,
 which takes fixes only). Fixes made on `release/4.0` are merged forward into it.
+
+### Security and privacy
+- **Mac and NVIDIA: no more false "GPU/Accelerator not supported" conflict.** The
+  package named CUDA and Metal as `Environment :: GPU` classifiers; ComfyUI's Manager
+  compares their full text with "Metal" or "CUDA" and never finds a match
+  (Comfy-Org/ComfyUI_frontend #15364, #17428). Radiance now declares no limit: it runs
+  on CUDA, Metal and the CPU.
+- **The Viewer runs no typed text as code.** The script panel and terminal `eval`
+  command, unused since 3.x, are removed, and so is a "ShotGrid sync" command that
+  only pretended to upload.
+- **Audio Transcribe uploads only when you pick `openai_api`.** `Auto` could send the
+  audio to OpenAI when a key was set; it now runs openai-whisper on this machine only.
+  A key typed into the node is no longer used, because ComfyUI saves it in the workflow
+  and in every image: set `OPENAI_API_KEY`. `openai_api_key_env` accepts only names that
+  contain OPENAI. `whisper_cli` now runs the same local package.
+- **Radiance starts fewer programs.** Deliver's Launch Folder is removed, Master Write
+  reads its build commit without running git, and the whisper command is no longer run.
+  What is left: ffmpeg and ffprobe, and Python for the DaVinci Resolve import.
+- **The Registry package is smaller:** `install.py`, the training scripts, the
+  model-pinning tools and OpenColorIO's Node.js build stay on GitHub. RUDRA ACES 2
+  (2.2 MB) downloads the first time a node needs it. `RADIANCE_ALLOW_DOWNLOADS=0` still
+  stops every download.
+- `tests/test_registry_policy.py` keeps these rules.
 
 ### Changed
 - **Licence: Radiance is now Apache-2.0** (was GPL-3.0-only). `LICENSE` holds the
   Apache 2.0 text and a new `NOTICE` file lists third-party notices. Releases up to
   4.0.x stay available under GPL-3.0. Model weights keep their own licences.
+- **SDR → HDR Analytic: masters look different from 4.0's**, as RUDRA 1.3.1 to
+  1.5's do.
+  - New nodes start on **BT.1886 shoulder** (RUDRA's default since 1.3.3): BT.1886
+    up to SDR code 165, then the highlight roll-off most video looks carry, rolled
+    back out (+2 stops at white). A saved graph keeps its own Source curve.
+  - **Clean skies** is on: an 8-bit source's steps are smoothed before the curve
+    stretches them into bands. A 10-bit, 16-bit or resized source is untouched.
+  - The highlight fill now lifts the Source curve's own baseline, takes no colour
+    from a much darker room beside a window, and holds a partly clipped speck to
+    its own band. In Python, `AnalyticOptions(source_curve="bt1886",
+    legacy_4_0=True)` makes 4.0's default master; for another one, give its own curve.
+- **AI Fill Re-render starts at 20 steps** (30 before), as RUDRA 1.5 does: about a
+  quarter faster.
+- **AI fill prompts:** a region prompt at strength 1, with no other region to fill,
+  drives the fill in one pass
+  (RUDRA 1.3.2), so it costs no more time than no prompt, and the fill moves very
+  slightly. RUDRA Fill Prompt's presets describe more of the area and end with the
+  words the LoRA was trained under; a new prompt is embedded once more.
 
 ### Added
+- **SDR → HDR Analytic, from RUDRA 1.3.1 to 1.5:** the Source curves BT.1886
+  shoulder, Reinhard and ACES 2 (SDR 100 nits, experimental); `clean_skies`; and
+  `compressed_source` for JPEG, WebP, H.264 and HEVC sources, which smooths codec
+  noise near white inside the fill and calms it from frame to frame. On the
+  shoulder, bright saturated colours keep their hue. Checked against RUDRA's own
+  native core: worst pixel 0.025 stop.
+- **AI Fill and AI Fill Re-render, from RUDRA 1.3.1 to 1.5:**
+  - The report measures flicker inside the fill (limit 0.10 stop) and horizontal
+    stripes (0.03 stop), and says when either is over.
+  - The blend weight settles where the source holds still, so the soft edge of a
+    small lamp pumps less.
+  - A batch that cuts to another shot is filled shot by shot; nothing carries over.
+  - AI Fill's `fallback` has a new choice, `regions`: only the lamp, arc or window
+    that flickers goes back to the master.
+  - A new prompt is read in seconds on the CPU instead of minutes, and a prompt
+    cache file cut short by a stopped run is made again.
 - **SDR → HDR AI Fill Re-render runs RUDRA AI fill v5** (RUDRA 1.3.0, 24 Nov
   2026), and v4.3 (RUDRA 1.2.4) on request (`region_model`). It draws a whole
   bright region again (a window, an open door, a sky just under white, a
@@ -34,6 +91,15 @@ which takes fixes only). Fixes made on `release/4.0` are merged forward into it.
   the specks only).
 
 ### Fixed
+- **Read: a cut-off "web-optimised" video is refused.** A half-copied MOV or MP4 whose
+  index comes first came back short without a word; Read now says how many frames are
+  missing.
+- **Mac (Metal):** Plate alignment, depth normalisation, Multipass's lighting fit and the
+  Viewer's change check asked Metal for 64-bit floats, which it does not have. They now
+  do that step on the CPU.
+- **SDR → HDR Analytic keeps the SDR's saturation** (RUDRA 1.3.1). The master took
+  its level from the Source curve but its colour from the sRGB curve, so BT.1886
+  masters were less saturated in the shadows and mid-tones.
 - **SDR → HDR Analytic (RUDRA): BT.1886 masters are no longer too dark in the
   shadows** (RUDRA 1.3.0, 24 Nov 2026; also on `release/4.0` for 4.0.1). A still
   or a video frame in ComfyUI holds the source's own 8-bit codes, and BT.1886 and
@@ -43,13 +109,21 @@ which takes fixes only). Fixes made on `release/4.0` are merged forward into it.
   unchanged; `AnalyticOptions(own_codes=False)` keeps the RUDRA command line's
   video path.
 
+### RUDRA 1.5 and licences
+- Checked against RUDRA 1.5.1 (25 Dec 2026). Everything above comes from RUDRA
+  commit `c70b2b9` (15 Dec 2026), the last one under Apache 2.0. RUDRA's code is
+  AGPL-3.0 from 16 Dec 2026 and none of that later code is in Radiance.
+- RUDRA 1.5.1 has no new model: ACES 2, AI fill v4.3 and v5 are the files Radiance
+  already pins, at Hub commits published under Apache 2.0. RUDRA 1.5 retired AI
+  fill v3; Radiance keeps it.
+
 ### RUDRA 1.3 models
 - Checked against fxtdstudios/rudra-models on 25 Nov 2026 (RUDRA 1.3.0, Hub
   commit `6fd8893`): RUDRA ACES 2 and AI fill v3 are byte-identical to the files
   Radiance pins, so nothing changes for them. AI fill v4.3 and v5 are pinned to
   `6fd8893` (see Added).
 
-## [4.0.2] - Unreleased
+## [4.0.2] - 2026-11-25
 
 Comfy Registry scan. The Registry flagged 3.5.0–3.5.4 ("command-injection",
 "arbitrary-file-launch"). Every finding was informational, but two came from

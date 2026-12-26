@@ -27,7 +27,8 @@ export const WHATS_NEW = Object.freeze([
         version: '4.1.0',
         items: [
             'RUDRA AI fill v5: redraws a bright window, door, sky, lamp or sun glare, steadier than before.',
-            'SDR → HDR Analytic: BT.1886 masters are no longer too dark in the shadows (RUDRA 1.3).',
+            'SDR → HDR Analytic follows RUDRA 1.5: true shadow colour, BT.1886 shoulder highlights, smoother skies.',
+            'Safer and quieter: no false GPU conflict on Macs, and audio is uploaded only if you choose OpenAI.',
             'New shot asks for its name and starts on an empty canvas; gizmos delete from the library.',
         ],
     },

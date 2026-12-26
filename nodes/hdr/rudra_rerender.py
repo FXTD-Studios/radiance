@@ -125,8 +125,9 @@ class RadianceSDRToHDRAIFillRerender:
                     "tooltip": "RUDRA app: source colour (0.3 of the model's), level 3.3 x SDR white, smoothing "
                                "0.8, dark detail at most 0.3 stops, near-white sources only. off: the model's own "
                                "colour and level, as registered on 9 Nov (it failed the level and flicker gates)."}),
-                "steps": ("INT", {"default": 30, "min": 4, "max": 80, "step": 1,
-                    "tooltip": "Denoising steps per window. RUDRA uses 30."}),
+                "steps": ("INT", {"default": 20, "min": 4, "max": 80, "step": 1,
+                    "tooltip": "Denoising steps per window. RUDRA uses 20 since 1.5 (30 before): about a quarter "
+                               "faster. Fewer than 15 can show horizontal stripes; the report measures them."}),
                 "seed": ("INT", {"default": 0, "min": 0, "max": 0xFFFFFFFF,
                     "tooltip": "Noise seed. The same seed and settings give the same fill."}),
                 "lora": ("STRING", {"default": "",
@@ -160,7 +161,7 @@ class RadianceSDRToHDRAIFillRerender:
 
     @torch.no_grad()
     def rerender(self, image, image_encoding, source, prompt_highlight, reconstructed_mask=None,
-                 condition="bt1886", finish=FINISHES[0], steps=30, seed=0, lora="", base_model="",
+                 condition="bt1886", finish=FINISHES[0], steps=20, seed=0, lora="", base_model="",
                  fill_package="", allow_download=True, keep_loaded=True, region_model="v5", keep_detail=False):
         from radiance.model import rudra_download
         from radiance.model import rudra_genfill as G
@@ -232,7 +233,8 @@ class RadianceSDRToHDRAIFillRerender:
         device = comfy.model_management.get_torch_device()
         model = G.get_model(base, Path(package), device, keep_loaded=bool(keep_loaded), lora=Path(lora_path))
 
-        s = G.FillSettings(steps=int(steps), seed=int(seed), prompt_highlight=str(prompt_highlight or "").strip())
+        s = G.FillSettings(steps=int(steps), seed=int(seed), prompt_highlight=str(prompt_highlight or "").strip(),
+                           prompt_pass="single")
         for text in {s.prompt, s.prompt_highlight} - {""}:
             model.prompts.get(text)
         model.prompts.release()
@@ -248,7 +250,7 @@ class RadianceSDRToHDRAIFillRerender:
         try:
             outs, alphas, rep = G.fill_frames(masters, model, view, s, ms, window=33, overlap=8,
                                               max_area=832 * 480, progress=progress,
-                                              rerender=rer, source_codes=codes)
+                                              rerender=rer, source_codes=codes, settle_alpha=G.SETTLE_BETA if app else 0.0)
         finally:
             if not keep_loaded:
                 G.release_model()
@@ -277,6 +279,7 @@ class RadianceSDRToHDRAIFillRerender:
             + (f", master SDR white {st['rerender_white']:g}" if "rerender_white" in st else ""),
             f"generated pixels: {st['generated_pixels']} ({100 * st['generated_fraction']:.3f} %)",
             f"frames flagged for flicker (> {G.TEMPORAL_FLAG} stops added): {st['flagged_frames']}",
+            *G.quality_lines(st),
             "contract: inside the region the SDR codes are NOT kept; outside it every pixel is the master's",
             json.dumps({"model": rep["model"], "settings": rep["settings"], "rerender": rep["rerender"]}, default=str),
         ]

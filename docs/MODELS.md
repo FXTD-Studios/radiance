@@ -81,6 +81,8 @@ Qwen's image model with its own RGBA VAE, so it can make and edit images with tr
 
 **Checked on 25 Nov 2026** against the Hub at RUDRA 1.3.0 (commit `6fd8893`): RUDRA ACES 2 and AI fill v3 are byte-identical to the files below, so a RUDRA 1.3 install and Radiance share them. RUDRA 1.3's analytic fix (BT.1886 masters too dark in the shadows) is in Radiance's **SDR → HDR Analytic (RUDRA)** too.
 
+**Checked again on 26 Dec 2026** against RUDRA 1.5.1: no new model. RUDRA ACES 2, AI fill v4.3 and AI fill v5 are the files below. RUDRA 1.5 retired AI fill v3; Radiance keeps it.
+
 | Files | Download | Save in |
 |---|---|---|
 | `manifest.json`, `parity.json`, `rudra_g1.ts`, `rudra_g1.onnx` | [RUDRA ACES 2](https://huggingface.co/fxtdstudios/rudra-models/tree/ab8da1b2db74099eb45cc39585df1d2edf7b3e34/models/RUDRA_ACES_2) | `models/radiance/RUDRA_ACES_2/` |
@@ -90,9 +92,9 @@ Qwen's image model with its own RGBA VAE, so it can make and edit images with tr
 | the whole repository | [Wan2.1-VACE-1.3B-diffusers](https://huggingface.co/Wan-AI/Wan2.1-VACE-1.3B-diffusers) | `models/radiance/Wan2.1-VACE-1.3B-diffusers/` |
 | `sdr2hdr_shadow_v1.safetensors` (RUDRA 3.x, fallback) | [Browse](https://huggingface.co/fxtdstudios/RUDRA/tree/main/sdr2hdr) | `models/radiance/` |
 
-**Nothing to set up.** Installing Radiance through ComfyUI-Manager or the Comfy Registry installs the libraries from `requirements.txt` (OpenColorIO 2.5+, diffusers 0.35+), and `install.py` checks them (printing the pip line for anything missing) and fetches RUDRA ACES 2; if you install by hand, it downloads on the first SDR → HDR run instead. The AI fill's files download the first time that node runs on a frame with clipped highlights: the LoRA package and the Wan base model (VAE, transformer, tokenizer), and the 11.4 GB umT5 text encoder only the first time you type a custom prompt (the default prompt is cached). Every file is pinned and hash-checked, and an interrupted download resumes. To keep everything offline, set `RADIANCE_ALLOW_DOWNLOADS=0` and put the files above in place yourself.
+**Nothing to set up.** Installing Radiance through ComfyUI-Manager or the Comfy Registry installs the libraries from `requirements.txt` (OpenColorIO 2.5+, diffusers 0.35+), and RUDRA ACES 2 downloads on the first SDR → HDR run. In a git checkout, Manager also runs `install.py`, which checks the libraries (printing the pip line for anything missing) and fetches RUDRA ACES 2 right away; the Registry package does not contain it. Going offline after a Registry install: run an SDR → HDR node once first, or put the files in place yourself. The AI fill's files download the first time that node runs on a frame with clipped highlights: the LoRA package and the Wan base model (VAE, transformer, tokenizer), and the 11.4 GB umT5 text encoder only the first time you type a custom prompt (the default prompt is cached). Every file is pinned and hash-checked, and an interrupted download resumes. To keep everything offline, set `RADIANCE_ALLOW_DOWNLOADS=0` and put the files above in place yourself.
 
-**Licence:** the RUDRA models (ACES 2, AI fill v3, v4.3 and v5) are Apache 2.0, so commercial use is allowed; Wan2.1-VACE-1.3B is Apache 2.0 from Wan-AI. The older RUDRA 3.x weights (`sdr2hdr_shadow_v1` and the temporal model) stay non-commercial ([weights licence](https://huggingface.co/fxtdstudios/RUDRA/blob/main/LICENSE)).
+**Licence:** the RUDRA model files Radiance pins (ACES 2, AI fill v3, v4.3 and v5) come from Hub commits published under Apache 2.0, so commercial use is allowed. RUDRA offers its models under AGPL-3.0 from 16 December 2026; copies obtained earlier under Apache 2.0 keep it; Wan2.1-VACE-1.3B is Apache 2.0 from Wan-AI. The older RUDRA 3.x weights (`sdr2hdr_shadow_v1` and the temporal model) stay non-commercial ([weights licence](https://huggingface.co/fxtdstudios/RUDRA/blob/main/LICENSE)).
 
 </details>
 

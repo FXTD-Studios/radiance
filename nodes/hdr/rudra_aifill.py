@@ -40,7 +40,7 @@ logger = logging.getLogger("radiance.nodes.hdr.rudra_aifill")
 ENCODINGS = ["Linear (Rec.709)", "Linear ACES2065-1 (AP0)", "ACEScg"]
 WINDOWS = [33, 17, 9, 49]
 FOCUS_CHOICES = ["frame", "region", "areas"]          # rudra_genfill.FOCUS
-FALLBACK_CHOICES = ["none", "spikes"]                 # rudra_genfill.FALLBACKS
+FALLBACK_CHOICES = ["none", "spikes", "regions"]                 # rudra_genfill.FALLBACKS
 
 
 def _to_acescg(rgb: np.ndarray, encoding: str) -> np.ndarray:
@@ -96,7 +96,7 @@ class RadianceSDRToHDRAIFill:
                 "prompt_highlight": ("STRING", {"default": "", "multiline": True,
                     "tooltip": "What to draw inside clipped highlights (e.g. 'soft clouds in a bright blue sky'). "
                                "Empty uses RUDRA's base prompt. A new prompt loads the 11 GB umT5 text encoder "
-                               "on the CPU once; its embedding is cached."}),
+                               "once and reads the prompt in seconds; its embedding is cached."}),
                 "brightness_offset": ("FLOAT", {"default": 0.0, "min": -3.0, "max": 3.0, "step": 0.05,
                     "tooltip": "Stops added to every clipped area's estimated brightness (RUDRA's Highlight "
                                "brightness). Still capped at max_gain_stops over the master."}),
@@ -164,7 +164,8 @@ class RadianceSDRToHDRAIFill:
                 "fallback": (FALLBACK_CHOICES, {"default": "none",
                     "tooltip": "spikes: a frame whose fill flickers (more than 0.25 stops beyond the master's own "
                                "change, both into it and out of it) is returned as the master's own frame. "
-                               "none: every fill is kept (v3). A fill that is not finite always falls back."}),
+                               "regions (RUDRA 1.3.1): the same one lamp, arc or window at a time, so the rest of the "
+                               "frame keeps its fill. none: every fill is kept (v3). A fill that is not finite always falls back."}),
             },
         }
 
@@ -229,7 +230,7 @@ class RadianceSDRToHDRAIFill:
                            negative=str(negative_prompt or ""),
                            prompt_highlight=str(prompt_highlight or ""),
                            prompt_shadow=str(prompt_shadow or "") if fill_shadows else "",
-                           prompt_strength=G.checked_prompt_strength(prompt_strength))
+                           prompt_strength=G.checked_prompt_strength(prompt_strength), prompt_pass="single")
         for text in {s.prompt, s.prompt_highlight, s.prompt_shadow, s.negative} - {""}:
             model.prompts.get(text)
         model.prompts.release()
@@ -254,7 +255,8 @@ class RadianceSDRToHDRAIFill:
             outs, alphas, rep = G.fill_frames(masters, model, view, s, ms, window=int(window),
                                               overlap=min(int(overlap), int(window) - 1),
                                               max_area=int(max_area), brightness=brightness,
-                                              progress=progress, focus=str(focus), fallback=str(fallback))
+                                              progress=progress, focus=str(focus), fallback=str(fallback),
+                                              settle_alpha=G.SETTLE_BETA)
         finally:
             if not keep_loaded:
                 G.release_model()
@@ -277,7 +279,9 @@ class RadianceSDRToHDRAIFill:
             f"cap {max_gain_stops:g} stops over the master",
             f"focus: {_focus_line(st)}; prompt strength {float(prompt_strength):g}",
             f"frames flagged for flicker (> {G.TEMPORAL_FLAG} stops added): {st['flagged_frames']}; "
-            f"fallback {fallback}: {st['fallback_frames']} frame(s) returned as the master",
+            f"fallback {fallback}: {st['fallback_frames']} frame(s) returned as the master"
+            + (f", {st['fallback_regions']} region(s) on their own" if st.get("fallback_regions") else ""),
+            *G.quality_lines(st),
             "contract: no 8-bit code of the master's ACES 2.0 SDR view changed; untouched pixels bit-identical",
             json.dumps({"model": rep["model"], "settings": rep["settings"]}, default=str),
         ]

@@ -166,7 +166,7 @@ test('each WebGPU gap is a parity gap, not a feature nobody has', () => {
 
 test('every WebGPU gap is written down where a person will read it', () => {
     const known = readFileSync(join(JS, '..', 'KNOWN_ISSUES.md'), 'utf8');
-    const bullets = known.split(/\n(?=- \*\*)/).filter((b) => /WebGPU/.test(b));
+    const bullets = known.split(/\n(?=- \*\*)/).filter((b) => /^- \*\*[^*]*WebGPU/.test(b));   // titled so: another entry may mention it
 
     assert.equal(bullets.length, 1,
         'KNOWN_ISSUES.md should carry exactly one WebGPU bullet; found '

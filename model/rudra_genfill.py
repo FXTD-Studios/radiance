@@ -30,8 +30,12 @@ Brought up to RUDRA ``feat/genfill-v4-finish`` 72c4a62 (12 Nov 2026):
   from the SOURCE's codes, the model is conditioned on the route's reading of
   them, and the fill is finished (:func:`finish_rerender`) and blended plainly
   (:func:`plain_blend`): inside the mask the SDR codes are NOT kept, outside it
-  every pixel is the master's. Needs the 12 Nov research v4 LoRA (the published v4.3
-  needs RUDRA 1.2.4's settings, which this port lacks).
+  every pixel is the master's. Runs the published v5 and v4.3 LoRAs, or the 12 Nov
+  research v4.
+* RUDRA 1.3.1 to 1.5: a flickering fill falls back one region at a time, the
+  blend weight settles where the source holds still, flicker and horizontal
+  stripes are measured, each shot of a batch is filled on its own, and a region
+  prompt drives the window in one pass.
 """
 from __future__ import annotations
 
@@ -42,7 +46,7 @@ import math
 import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -779,6 +783,21 @@ class PromptBank:
     def key(text: str) -> str:
         return hashlib.sha256(text.strip().encode()).hexdigest()[:24]
 
+    def _encode(self, enc, input_ids, attention_mask):
+        """(1, 512, dim) float32 on the CPU. RUDRA 1.3.2: the encoder reads the prompt's own tokens only (the padded
+        ones are masked out of every attention, so the result is the same), about 40 of 512: seconds on a CPU
+        instead of minutes. A tokenizer that pads on the left is encoded whole, masked."""
+        import torch
+        n = int(attention_mask.gt(0).sum())
+        if n > 0 and bool(attention_mask[0, :n].gt(0).all()):
+            h = enc(input_ids[:, :n].to(self.device), attention_mask[:, :n].to(self.device)).last_hidden_state.float().cpu()
+            e = torch.zeros((1, input_ids.shape[1], h.shape[-1]), dtype=torch.float32)
+            e[:, :n] = h
+            return e
+        e = enc(input_ids.to(self.device), attention_mask.to(self.device)).last_hidden_state.float().cpu()
+        e[:, n:] = 0
+        return e
+
     def has(self, text: str) -> bool:
         """Whether get(text) is instant: in memory or in the disk cache (no umT5 load)."""
         k = self.key(text)
@@ -806,9 +825,14 @@ class PromptBank:
             return self._mem[k]
         f = self.cache / f"{k}.pt" if self.cache else None
         if f and f.exists():
-            e = torch.load(f, map_location="cpu", weights_only=True)
-            self._mem[k] = e
-            return e
+            try:
+                e = torch.load(f, map_location="cpu", weights_only=True)
+            except Exception as exc:  # noqa: BLE001 - a file cut short (a run stopped mid-save) is made again
+                logger.warning("[RUDRA AI fill] the cached prompt %s could not be read (%s): reading it again", f.name, exc)
+                e = None
+            if e is not None:
+                self._mem[k] = e
+                return e
         if self.base is None:
             raise KeyError(f"no embeddings for prompt {text!r} and no text encoder to make them")
         if self._encoder is None:
@@ -819,13 +843,14 @@ class PromptBank:
             t = tok([" ".join(text.split())], padding="max_length", max_length=MAX_SEQUENCE_LENGTH,
                     truncation=True, add_special_tokens=True, return_attention_mask=True, return_tensors="pt")
             n = int(t.attention_mask.gt(0).sum())
-            e = enc(t.input_ids.to(self.device), t.attention_mask.to(self.device)).last_hidden_state.float().cpu()
-        e[:, n:] = 0
-        if f:
+            e = self._encode(enc, t.input_ids, t.attention_mask)
+        if f:                                        # written whole or not at all (.part, then renamed)
             try:
                 f.parent.mkdir(parents=True, exist_ok=True)
-                torch.save(e, f)
-                f.with_suffix(".json").write_text(json.dumps({"text": text, "tokens": n}))
+                part = f.with_name(f.name + ".part")
+                torch.save(e, part)
+                os.replace(part, f)
+                f.with_suffix(".json").write_text(json.dumps({"text": text, "tokens": n}), encoding="utf-8")
             except OSError as exc:
                 logger.debug("prompt cache not written: %s", exc)
         self._mem[k] = e
@@ -847,6 +872,14 @@ class FillSettings:
     # above 1 extrapolates away from the base prompt (stronger adherence, experimental: the v3
     # gates were passed at 1).
     prompt_strength: float = 1.0
+    # RUDRA 1.3.2: how one region prompt at strength 1 is applied. 'blend': the base prompt's prediction and the
+    # region prompt's, blended by the region's mask (two passes a step). 'single': the region prompt drives the
+    # window in one pass; outside the region the window is the master's own context either way. Two region prompts, or
+    # another strength, always blend. RUDRA's app runs 'single', and so do the nodes.
+    prompt_pass: str = "blend"
+
+
+PROMPT_PASSES = ("blend", "single")
 
 
 def checked_prompt_strength(v) -> float:
@@ -1023,9 +1056,18 @@ class WanFill:
                 if text.strip() and key in weights and weights[key].any():
                     regions.append((weights[key], self.prompts.get(text)))
             neg = self.prompts.get(s.negative) if s.guidance > 1 else None
+            if s.prompt_pass not in PROMPT_PASSES:
+                raise ValueError(f"prompt_pass must be one of {', '.join(PROMPT_PASSES)}")
+            drive = base
+            # One pass only when nothing else is filled: another region (shadows without a prompt of their own)
+            # keeps the base prompt, which takes the blend.
+            filled = [w for w in weights.values() if w.any()]
+            if (s.prompt_pass == "single" and len(regions) == 1 and s.prompt_strength == 1.0
+                    and len(filled) == 1):
+                drive, regions = regions[0][1], []
             self.scheduler.set_timesteps(s.steps, device=self.device)
             for i, t in enumerate(self.scheduler.timesteps):
-                eps = self._predict(x, t, base, ctx, scale)
+                eps = self._predict(x, t, drive, ctx, scale)
                 for w, e in regions:
                     if s.prompt_strength == 1.0:
                         eps = eps * (1 - w) + self._predict(x, t, e, ctx, scale) * w
@@ -1093,11 +1135,255 @@ def _small(x: np.ndarray, side: int = 256) -> np.ndarray:
 
 
 TEMPORAL_FLAG = 0.25      # stops of frame-to-frame change the fill adds beyond the master's own
-FALLBACKS = ("none", "spikes")   # RUDRA 1.1: what a flickering fill frame falls back to (fill_frames)
+# What a flickering fill falls back to (fill_frames): the whole frame (RUDRA 1.1) or one fill region (1.3.1).
+FALLBACKS = ("none", "spikes", "regions")
+REGION_GAP_PX = 8         # fill areas closer than this are one region (a lamp and its glints)
 
 
 def _over(temporal) -> bool:
     return bool(temporal is not None and temporal > TEMPORAL_FLAG)
+
+
+# ── RUDRA 1.3.1 to 1.5: fill regions, flicker, the settled weight, stripes, cuts ──
+# Ported from rudra/genfill/{run,settle,stripes}.py at commit c70b2b9 (15 Dec 2026, Apache 2.0).
+def fill_regions(alpha: np.ndarray, gap: int = REGION_GAP_PX) -> tuple[np.ndarray, int]:
+    """1.3.1: the frame's fill split into regions: connected areas of alpha > 0, areas within `gap` pixels
+    joined. Returns (labels, count): labels 0 outside the fill, 1..count inside (int32, the frame's size)."""
+    import cv2
+    on = (alpha > 0).astype(np.uint8)
+    if not on.any():
+        return np.zeros(alpha.shape, np.int32), 0
+    grown = cv2.dilate(on, np.ones((2 * gap + 1, 2 * gap + 1), np.uint8)) if gap > 0 else on
+    n, labels = cv2.connectedComponents(grown, connectivity=8)
+    labels = np.where(on > 0, labels, 0).astype(np.int32)
+    return labels, int(n - 1)
+
+
+def shrink_labels(labels: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
+    """Nearest-neighbour labels at `shape` (the size small() gives), pixel centres as cv2 INTER_NEAREST."""
+    h, w = labels.shape
+    ys = np.minimum((np.arange(shape[0]) * h) // shape[0], h - 1)
+    xs = np.minimum((np.arange(shape[1]) * w) // shape[1], w - 1)
+    return labels[np.ix_(ys, xs)]
+
+
+def region_excess(prev, cur, labels_small: np.ndarray, count: int) -> np.ndarray:
+    """temporal_excess per region (NaN where a region has no pixels at this size, or there is no prev)."""
+    out = np.full(count + 1, np.nan)
+    if prev is None or prev[0].shape != cur[0].shape or labels_small.shape != cur[0].shape[:2]:
+        return out
+    lum = lambda x: np.log2(np.maximum(x @ np.array([0.2722, 0.6741, 0.0537], np.float32), 1e-4))
+    d_fill = np.abs(lum(cur[1]) - lum(prev[1]))
+    d_master = np.abs(lum(cur[0]) - lum(prev[0]))
+    touched = (cur[2] > 0) | (prev[2] > 0)
+    for k in range(1, count + 1):
+        sel = touched & (labels_small == k)
+        if sel.any():
+            out[k] = max(0.0, float(d_fill[sel].mean() - d_master[sel].mean()))
+    return out
+
+
+def flickering_regions(prev, cur, nxt, labels: np.ndarray, count: int) -> list[int]:
+    """1.3.1: the regions of `cur` whose fill jumps more than TEMPORAL_FLAG stops beyond the master's own
+    change both into this frame and out of it (fallback 'spikes', one region at a time)."""
+    if count == 0 or prev is None or nxt is None:
+        return []
+    ls = shrink_labels(labels, cur[0].shape[:2])
+    into, out_of = region_excess(prev, cur, ls, count), region_excess(cur, nxt, ls, count)
+    return [k for k in range(1, count + 1) if into[k] > TEMPORAL_FLAG and out_of[k] > TEMPORAL_FLAG]
+
+
+def revert_regions(master: np.ndarray, out: np.ndarray, alpha: np.ndarray, labels: np.ndarray,
+                   bad: list[int]) -> tuple[np.ndarray, np.ndarray]:
+    """Those regions back to the master, bit for bit (and out of rudra.generated); every other fill kept.
+    A region holds all of its fill (alpha falls to 0 at its edge), so no seam is left."""
+    if not bad:
+        return out, alpha
+    r = np.isin(labels, bad)
+    out, alpha = out.copy(), alpha.copy()
+    out[r] = master[r]
+    alpha[r] = 0.0
+    return out, alpha
+
+
+FLICKER_LIMIT_EV = 0.10   # 1.3.1: the shot check's T limit, now measured on every fill for the QC report
+FLICKER_CLIP_CODE = 250   # still clipped pixels: the source's largest code at least this ...
+FLICKER_STILL_CODES = 2   # ... and moving at most this many codes since the frame before
+
+
+class FlickerMeter:
+    """1.3.1: flicker inside the fill, as the shot check measures it (gate T, shot_gates.py): over the pixels
+    the source clips and holds still, the frame-to-frame change of the written picture's log2 luminance, its
+    median and 95th percentile in stops (limit FLICKER_LIMIT_EV). A histogram, so a long 4K shot costs no memory."""
+    BINS = np.linspace(0.0, 4.0, 4001)
+    LUMA = np.array([0.2722287168, 0.6740817658, 0.0536895174], np.float32)
+
+    def __init__(self):
+        self.hist = np.zeros(len(self.BINS) - 1, np.int64)
+        self.prev = None
+
+    def add(self, codes: np.ndarray, picture_ap1: np.ndarray) -> None:
+        y = picture_ap1.astype(np.float32) @ self.LUMA
+        top = codes.max(-1)
+        if self.prev is not None and self.prev[0].shape == codes.shape:
+            pc, py = self.prev
+            still = ((top >= FLICKER_CLIP_CODE) & (np.abs(codes.astype(np.int16) - pc.astype(np.int16)).max(-1) <= FLICKER_STILL_CODES)
+                     & (y > 0) & (py > 0))
+            if still.any():
+                d = np.abs(np.log2(y[still]) - np.log2(py[still]))
+                self.hist += np.histogram(np.minimum(d, self.BINS[-1] - 1e-6), self.BINS)[0]
+        self.prev = (codes, y)
+
+    def quantile(self, q: float) -> float | None:
+        n = int(self.hist.sum())
+        if n == 0:
+            return None
+        k = int(np.searchsorted(np.cumsum(self.hist), q * n))
+        return float(self.BINS[min(k + 1, len(self.BINS) - 1)])
+
+    def report(self) -> dict:
+        p95 = self.quantile(0.95)
+        return {'fill_flicker_median_ev': self.quantile(0.5), 'fill_flicker_p95_ev': p95,
+                'fill_flicker_limit_ev': FLICKER_LIMIT_EV, 'fill_flicker_pixels': int(self.hist.sum()),
+                'fill_flicker_pass': None if p95 is None else bool(p95 <= FLICKER_LIMIT_EV)}
+
+
+SETTLE_STILL_CODES = 2      # as gate T and FlickerMeter: the source holds still within 2 codes
+SETTLE_BETA = 0.25          # the share of this frame's weight in the average (1 = no settling)
+PURE_FROM_ALPHA = 0.02      # below this weight the fill's own value cannot be recovered from the blend
+
+
+def _codes255(codes: np.ndarray) -> np.ndarray:
+    c = np.asarray(codes)
+    if c.dtype.kind == 'f':
+        c = np.rint(np.clip(c, 0.0, 1.0) * 255.0) if c.size and float(np.nanmax(c)) <= 1.0 else np.rint(c)
+    return c.astype(np.int16)
+
+
+class AlphaSettle:
+    """Frame by frame, in order: apply(codes, master, out, alpha) -> (out, alpha).
+
+    codes: the source's codes (H, W, 3), uint8 or [0, 1]; master: the master's frame (H, W, 3), linear;
+    out: the frame as filled, = (1 - alpha) master + alpha fill; alpha: rudra.generated (H, W)."""
+
+    def __init__(self, beta: float = SETTLE_BETA, still_codes: int = SETTLE_STILL_CODES):
+        if not 0.0 < beta <= 1.0:
+            raise ValueError('beta must be in (0, 1]')
+        self.beta, self.still_codes = float(beta), int(still_codes)
+        self.prev: np.ndarray | None = None
+        self.avg: np.ndarray | None = None
+        self.settled_pixels = 0
+
+    def apply(self, codes, master: np.ndarray, out: np.ndarray, alpha: np.ndarray, view=None):
+        """view: the master's SDR view (composite.r_safe_blend's). Given, the settled weight is held to the R
+        contract again (PR #109 review): an averaged weight can be larger than the one r_safe_blend accepted for
+        this frame, so it is brought down, pixel by pixel, until no 8-bit code of the SDR view changes."""
+        a = np.asarray(alpha, np.float32)
+        if codes is None:                                    # nothing to tell stillness by: restart
+            self.prev, self.avg = None, None
+            return out, alpha
+        c = _codes255(codes)
+        if self.prev is None or self.prev.shape != c.shape or self.avg is None or self.avg.shape != a.shape:
+            self.prev, self.avg = c, a.copy()
+            return out, alpha
+        still = np.abs(c - self.prev).max(-1) <= self.still_codes
+        avg = np.where(still, self.avg + self.beta * (a - self.avg), a).astype(np.float32)
+        self.prev, self.avg = c, avg
+        # Only pixels whose fill can be recovered from the blend are settled; below PURE_FROM_ALPHA a pixel is
+        # written as made (PR #109 review: it used to fall back to the master and lose its fill).
+        ok = still & (a > PURE_FROM_ALPHA) & (avg > 0)
+        if not ok.any() or self.beta >= 1.0:
+            return out, alpha
+        m, o, w, s = master[ok].astype(np.float32), out[ok].astype(np.float32), a[ok][:, None], avg[ok][:, None]
+        pure = (o - (1.0 - w) * m) / w
+        new_out, new_alpha = np.array(out, copy=True), np.array(alpha, copy=True)
+        if view is not None:
+            safe_out, safe_alpha = r_safe_blend(m[:, None, :], pure[:, None, :], s[:, 0][:, None], view)
+            new_out[ok] = safe_out[:, 0, :].astype(new_out.dtype)
+            new_alpha[ok] = safe_alpha[:, 0].astype(new_alpha.dtype)
+        else:
+            new_out[ok] = ((1.0 - s) * m + s * pure).astype(new_out.dtype)
+            new_alpha[ok] = avg[ok].astype(new_alpha.dtype)
+        self.settled_pixels += int(ok.sum())
+        return new_out, new_alpha
+
+
+STRIPE_LUMA = np.array([0.2722287168, 0.6740817658, 0.0536895174], np.float32)   # AP1, as the shot gates
+STRIPE_LIMIT_STOPS = 0.03     # 09V: 8 steps 0.039..0.080, 30 steps 0.013..0.022 (tools/stripe_study.py)
+STRIPE_EVERY = 8              # one frame in 8 is measured (and the last)
+STRIPE_SIGMA = 3.0
+STRIPE_MIN_LINE = 32
+STRIPE_MIN_PIXELS = 2000
+
+
+def stripe_level(rgb: np.ndarray, alpha: np.ndarray) -> float | None:
+    """The stripe level of one frame's fill, in stops; None when the fill is too small to tell."""
+    import cv2
+    m = cv2.erode((np.asarray(alpha) > 0.5).astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
+    if int(m.sum()) < STRIPE_MIN_PIXELS:
+        return None
+    lum = np.log2(np.maximum(np.asarray(rgb, np.float32) @ STRIPE_LUMA, 1e-6)).astype(np.float32)
+    hp = np.where(m, lum - cv2.GaussianBlur(lum, (0, 0), STRIPE_SIGMA), 0.0)
+    rc, cc = m.sum(1), m.sum(0)
+    rows = hp.sum(1)[rc >= STRIPE_MIN_LINE] / rc[rc >= STRIPE_MIN_LINE]
+    cols = hp.sum(0)[cc >= STRIPE_MIN_LINE] / cc[cc >= STRIPE_MIN_LINE]
+    if rows.size < 8 or cols.size < 8:
+        return None
+    return float(np.sqrt(max(0.0, float(np.var(rows)) - float(np.var(cols)))))
+
+
+class StripeMeter:
+    """Frame by frame (every STRIPE_EVERY-th and the last): add(index, rgb, alpha, last=False); report()."""
+
+    def __init__(self, every: int = STRIPE_EVERY):
+        self.every = max(1, int(every))
+        self.levels: list[tuple[int, float]] = []
+
+    def add(self, index: int, rgb: np.ndarray, alpha: np.ndarray, last: bool = False) -> None:
+        if index % self.every and not last:
+            return
+        level = stripe_level(rgb, alpha)
+        if level is not None:
+            self.levels.append((int(index), level))
+
+    def report(self) -> dict:
+        if not self.levels:
+            return {'fill_stripes_max_stops': None, 'fill_stripes_median_stops': None, 'fill_stripes_frames': 0,
+                    'fill_stripes_limit_stops': STRIPE_LIMIT_STOPS, 'fill_stripes_pass': None, 'fill_stripes_worst_frame': None}
+        v = np.array([l for _, l in self.levels])
+        worst = self.levels[int(np.argmax(v))][0]
+        top = round(float(v.max()), 4)   # PR #109 review: the pass decision on the value written, as the QC report reads it
+        return {'fill_stripes_max_stops': top, 'fill_stripes_median_stops': round(float(np.median(v)), 4),
+                'fill_stripes_frames': len(self.levels), 'fill_stripes_limit_stops': STRIPE_LIMIT_STOPS,
+                'fill_stripes_pass': bool(top <= STRIPE_LIMIT_STOPS), 'fill_stripes_worst_frame': worst}
+
+
+def _cut_thumb(codes: np.ndarray) -> np.ndarray:
+    """A frame's 8-bit codes as 16 x 9 block means of their luma (the cut test's picture)."""
+    y = codes.astype(np.float32) @ np.array([0.2126, 0.7152, 0.0722], np.float32)
+    h, w = y.shape
+    ys, xs = np.linspace(0, h, 10).astype(int), np.linspace(0, w, 17).astype(int)
+    return np.array([[y[ys[r]:max(ys[r + 1], ys[r] + 1), xs[c]:max(xs[c + 1], xs[c] + 1)].mean() for c in range(16)]
+                     for r in range(9)], np.float32)
+
+
+def is_cut(a: np.ndarray, b: np.ndarray) -> bool:
+    """11 Dec 2026 (audit M3): a cut between two frames' thumbnails, as the native motion clean decides it
+    (motion_clean_cut): the block means stop correlating (below 0.4), or, with a flat frame on either side (a fade to
+    black), the level jumps by more than 30 codes. A fade, a pan or a flash that keeps the layout is not a cut."""
+    va, vb = float(a.var()), float(b.var())
+    if va < 1.0 or vb < 1.0:
+        return abs(float(a.mean()) - float(b.mean())) > 30.0
+    c = float(np.mean((a - a.mean()) * (b - b.mean())) / np.sqrt(va * vb))
+    return c < 0.4
+
+
+def shots_of(codes: Sequence[np.ndarray]) -> List[Tuple[int, int]]:
+    """The batch's shots as (first, end) frame ranges, split where is_cut says so."""
+    thumbs = [_cut_thumb(c) for c in codes]
+    starts = [0] + [i for i in range(1, len(thumbs)) if is_cut(thumbs[i - 1], thumbs[i])]
+    return list(zip(starts, starts[1:] + [len(thumbs)]))
+
 
 
 # ── focus (RUDRA 7-8 Nov 2026): what the model sees ───────────────────────────
@@ -1305,13 +1591,79 @@ def condition_of(codes: np.ndarray, condition: str, view) -> np.ndarray:
     return (lin.astype(np.float64) @ M_REC709_TO_AP1.T).astype(np.float32)
 
 
+def _join_reports(reports: List[dict], shots: List[Tuple[int, int]], size: int) -> dict:
+    """One report for a batch filled shot by shot: counts added up, the worst flicker and stripes kept."""
+    if len(reports) == 1:
+        return reports[0]
+    out = dict(reports[0])
+    st = dict(out["stats"])
+    parts = [r["stats"] for r in reports]
+    for k in ("frames", "windows", "generated_pixels", "region_pixels", "windows_generated", "flagged_frames",
+              "fallback_frames", "fallback_regions", "fill_regions", "fill_flicker_pixels", "fill_stripes_frames"):
+        st[k] = sum(int(p.get(k) or 0) for p in parts)
+    if "settled_pixels" in st:
+        st["settled_pixels"] = sum(int(p.get("settled_pixels") or 0) for p in parts)
+    st["generated_fraction"] = st["generated_pixels"] / float(max(1, st["frames"] * size))
+    for key, passed in (("fill_flicker_p95_ev", "fill_flicker_pass"), ("fill_stripes_max_stops", "fill_stripes_pass")):
+        i = max(range(len(parts)), key=lambda j: -1.0 if parts[j].get(key) is None else parts[j][key])
+        prefix = key.rsplit("_", 2)[0] if key.startswith("fill_flicker") else "fill_stripes"
+        for k, v in parts[i].items():
+            if k.startswith(prefix) and k not in ("fill_flicker_pixels", "fill_stripes_frames"):
+                st[k] = v
+        if st.get("fill_stripes_worst_frame") is not None and passed == "fill_stripes_pass":
+            st["fill_stripes_worst_frame"] += shots[i][0]
+    st["shots"] = [list(x) for x in shots]
+    out["stats"] = st
+    out["frames"] = [dict(f, frame=f["frame"] + a) for r, (a, _b) in zip(reports, shots) for f in r["frames"]]
+    return out
+
+
 def fill_frames(masters: List[np.ndarray], model, view, s: FillSettings, ms: MaskSettings,
                 window: int = 33, overlap: int = 8, max_area: int = 832 * 480,
                 brightness: Optional[BrightnessSettings] = None,
                 progress: Optional[Callable[..., None]] = None,
                 focus: str = "frame", fallback: str = "none",
                 rerender: Optional[Rerender] = None,
-                source_codes: Optional[List[np.ndarray]] = None) -> Tuple[List[np.ndarray], List[np.ndarray], dict]:
+                source_codes: Optional[List[np.ndarray]] = None,
+                settle_alpha: float = 0.0) -> Tuple[List[np.ndarray], List[np.ndarray], dict]:
+    """fill_shot on each shot of the batch (RUDRA 1.5 fills one shot at a time): windows, averages and the settled
+    weight never run on across a cut. Frames before and after a cut are told apart by is_cut on their codes."""
+    if len(masters) < 2 or (rerender is not None and (source_codes is None or len(source_codes) != len(masters))):
+        shots = [(0, len(masters))]                  # one frame, or an input fill_shot refuses with its reason
+    else:
+        codes = (source_codes if rerender is not None else (np.rint(np.clip(view.forward(_small(m)), 0, 1) * 255) for m in masters))
+        shots = shots_of(codes)
+    if len(shots) == 1:
+        return fill_shot(masters, model, view, s, ms, window, overlap, max_area, brightness, progress, focus,
+                         fallback, rerender, source_codes, settle_alpha)
+    full = bool(rerender is not None and rerender.full_last)
+    counts = [len(plan_windows(b - a, window, overlap, full_last=full)) for a, b in shots]
+    outs, alphas, reports, done = [], [], [], 0
+    for (a, b), n_win in zip(shots, counts):
+        def tell(_a=a, _done=done, **o):
+            if "window" in o:
+                o.update(window=o["window"] + _done, windows=sum(counts))
+            if "frame" in o:
+                o.update(frame=o["frame"] + _a, frames=len(masters))
+            progress(**o)
+        got = fill_shot(masters[a:b], model, view, s, ms, window, overlap, max_area, brightness,
+                        tell if progress else None, focus, fallback, rerender,
+                        source_codes[a:b] if source_codes is not None else None, settle_alpha)
+        outs += got[0]
+        alphas += got[1]
+        reports.append(got[2])
+        done += n_win
+    return outs, alphas, _join_reports(reports, shots, masters[0].shape[0] * masters[0].shape[1])
+
+
+def fill_shot(masters: List[np.ndarray], model, view, s: FillSettings, ms: MaskSettings,
+              window: int = 33, overlap: int = 8, max_area: int = 832 * 480,
+              brightness: Optional[BrightnessSettings] = None,
+              progress: Optional[Callable[..., None]] = None,
+              focus: str = "frame", fallback: str = "none",
+              rerender: Optional[Rerender] = None,
+              source_codes: Optional[List[np.ndarray]] = None,
+              settle_alpha: float = 0.0) -> Tuple[List[np.ndarray], List[np.ndarray], dict]:
     """ACEScg masters (H,W,3) in frame order -> (filled masters, generated weights, report).
 
     RUDRA's run.fill_master step for step, frames in memory: the model sees the
@@ -1326,7 +1678,10 @@ def fill_frames(masters: List[np.ndarray], model, view, s: FillSettings, ms: Mas
     the boxes nothing is generated.
     fallback: 'spikes' writes the master's own frame for a frame whose fill jumps more than
     TEMPORAL_FLAG stops beyond the master's own change both into it and out of it; 'none' keeps
-    every fill. Either way a fill that is not finite falls back.
+    every fill; 'regions' (1.3.1) does it one fill region at a time, so a flickering arc goes back to the
+    master and the steady lamps beside it keep their fill. Either way a fill that is not finite falls back.
+    settle_alpha (1.5): > 0, the blend weight averaged where the source holds still (AlphaSettle's beta; 0.25 is
+    RUDRA's), which steadies the feathered edge of a small lamp; 0 writes every weight as made.
     rerender (v4): source_codes, the SDR the master was made from as 8-bit codes (H, W, 3) per
     frame, give the regions and the condition; brightness and the gain cap are off; the fill is
     finished and blended plainly (the codes inside the mask are not kept).
@@ -1411,16 +1766,34 @@ def fill_frames(masters: List[np.ndarray], model, view, s: FillSettings, ms: Mas
     per_frame = []
     prev_small = None
     pending = None                                   # the frame waiting for the next one (fallback)
+    flicker, stripes = FlickerMeter(), StripeMeter()   # measured on the picture as returned
+    settler = AlphaSettle(settle_alpha) if settle_alpha > 0 else None
 
-    def commit(e, spike_reason):
+    def commit(e, spike_reason, nxt_small=None):
         i, out, alpha = e["i"], e["out"], e["alpha"]
         reason = e["reason"] or spike_reason
+        regions_n = regions_back = 0
         if reason and alpha.any():
             out, alpha = masters[i], np.zeros_like(alpha)
+        elif fallback == "regions" and alpha.any():
+            labels, regions_n = fill_regions(alpha)
+            bad = flickering_regions(e["prev_small"], e["small"], nxt_small, labels, regions_n)
+            if bad and len(bad) == regions_n:
+                out, alpha, reason = masters[i], np.zeros_like(alpha), "flicker"
+            else:
+                out, alpha = revert_regions(masters[i], out, alpha, labels, bad)
+            regions_back = len(bad)
+            stats["fallback_regions"] = stats.get("fallback_regions", 0) + regions_back
+            stats["fill_regions"] = stats.get("fill_regions", 0) + regions_n
+        if settler is not None:                      # after the fallbacks, in frame order
+            # The re-render changes the SDR view on purpose; the fill (v3) keeps its codes on the settled weight.
+            out, alpha = settler.apply(e["codes"], masters[i], out, alpha, view=view if rerender is None else None)
+        flicker.add(e["codes"], out)
+        stripes.add(i, out, alpha, last=i == len(masters) - 1)
         outs[i], alphas[i] = out, alpha
         per_frame.append({"frame": i, "generated_fraction": float((alpha > 0).mean()),
                           "temporal_excess_stops": e["temporal"], "flagged": _over(e["temporal"]),
-                          "fell_back": reason})
+                          "fell_back": reason, "regions": regions_n, "regions_fell_back": regions_back})
         stats["generated_pixels"] += int((alpha > 0).sum())
         stats["region_pixels"] += e["region_px"]
         if progress:
@@ -1543,13 +1916,14 @@ def fill_frames(masters: List[np.ndarray], model, view, s: FillSettings, ms: Mas
                 out, alpha = master, np.zeros((H, W), np.float32)
             cur_small = (_small(master), _small(out), _small(alpha.astype(np.float32)))
             temporal = temporal_excess(prev_small, cur_small)
-            prev_small = cur_small
+            before_small, prev_small = prev_small, cur_small
             entry = {"i": i, "out": out, "alpha": alpha, "region_px": int(region.sum()),
-                     "temporal": temporal, "reason": reason}
+                     "temporal": temporal, "reason": reason, "codes": codes, "small": cur_small,
+                     "prev_small": before_small}
             if pending is not None:
                 spike = (fallback == "spikes" and pending["alpha"].any() and _over(pending["temporal"])
                          and _over(temporal))
-                commit(pending, "flicker" if spike else None)
+                commit(pending, "flicker" if spike else None, cur_small)
             pending = entry
         for L in lanes:                              # keep only what the next window reads
             for i in list(L["gen_work"]):
@@ -1566,13 +1940,17 @@ def fill_frames(masters: List[np.ndarray], model, view, s: FillSettings, ms: Mas
     stats["flagged_frames"] = sum(1 for f in per_frame if f["flagged"])
     stats["fallback_frames"] = sum(1 for f in per_frame if f["fell_back"])
     stats["generated_fraction"] = stats["generated_pixels"] / float(max(1, len(masters) * H * W))
+    stats.update(flicker.report())
+    stats.update(stripes.report())
+    if settler is not None:
+        stats["settled_pixels"] = settler.settled_pixels
     contract = ("region re-render (v4): inside the mask the SDR codes are NOT kept (plain_blend); outside it "
                 "every pixel is the master's, bit-identical" if rerender is not None else
                 "no 8-bit code of the master SDR view changed (r_safe_blend); untouched pixels bit-identical")
     report = {"model": getattr(model, "identity", {}), "settings": asdict(s), "mask": asdict(ms),
               "brightness": None if brightness is None else {**brightness.identity, "offset": brightness.offset,
                                                              "shape_gain": brightness.shape_gain},
-              "focus": focus, "fallback": fallback,
+              "focus": focus, "fallback": fallback, "settle_alpha": settle_alpha,
               "rerender": asdict(rerender) if rerender is not None else None,
               "window": window, "overlap": overlap, "max_area": max_area, "stats": stats, "frames": per_frame,
               "contract": contract, "release_authorized": False}
@@ -1582,6 +1960,23 @@ def fill_frames(masters: List[np.ndarray], model, view, s: FillSettings, ms: Mas
 # ─────────────────────────────────────────────────────────────────────────────
 #  finding the files
 # ─────────────────────────────────────────────────────────────────────────────
+
+def quality_lines(stats: dict) -> List[str]:
+    """RUDRA's QC of a fill, in words: flicker on still clipped pixels and horizontal stripes, against its limits."""
+    p95, top = stats.get("fill_flicker_p95_ev"), stats.get("fill_stripes_max_stops")
+    lines = []
+    if stats.get("frames", 0) > 1:
+        lines.append("flicker inside the fill: not measured (no still clipped pixels)" if p95 is None else
+                     f"flicker inside the fill: {p95:.3f} stop (limit {FLICKER_LIMIT_EV:.2f})"
+                     + ("" if stats.get("fill_flicker_pass") else " - OVER: play the shot before delivery"))
+    if top is not None:
+        lines.append(f"horizontal stripes: {top:.3f} stop (limit {STRIPE_LIMIT_STOPS:.2f})"
+                     + ("" if stats.get("fill_stripes_pass") else
+                        f" - OVER at frame {stats.get('fill_stripes_worst_frame')}: try more steps"))
+    if len(stats.get("shots") or []) > 1:
+        lines.append(f"cuts: {len(stats['shots']) - 1}; each shot was filled on its own")
+    return lines
+
 
 def resolve_base(explicit: str = "") -> Optional[str]:
     """Wan2.1-VACE-1.3B-diffusers: explicit folder, RADIANCE_WAN_VACE, models/radiance/,

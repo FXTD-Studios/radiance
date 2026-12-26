@@ -5,7 +5,8 @@ by stage as ``native/deliver/src/master.cpp grade_master`` runs it:
 
     1. baseline     the inverse of the curve that made the SDR (Source picker:
                     BT.1886, BT.1886 shadows, ACES, Hable, AgX, camera log,
-                    plain clip), white at 203 nits
+                    Reinhard, plain clip), white at 203 nits. An 8-bit frame is
+                    debanded first (Clean skies, RUDRA 1.5)
     2. clip fill    what goes where the SDR clipped: partly clipped channels
                     from the ones that survived, a smooth fill and a dome for
                     a large blown region, a peak and falloff for a lamp or the
@@ -21,8 +22,12 @@ by stage as ``native/deliver/src/master.cpp grade_master`` runs it:
 
 Sources (FXTD-Studios/RUDRA, Apache 2.0, commit 74f03b6, 10 Nov 2026):
 rudra/source_baseline.py, native/core/src/{baseline,source_curve,clip_fill,
-composite,master}.cpp, native/deliver/src/master.cpp. Copyright 2026 FXTD
-Studios; see RUDRA's LICENSE and NOTICE. Tested against the native core's own
+composite,master}.cpp, native/deliver/src/master.cpp. The RUDRA 1.3.1 to 1.5
+changes (colour through the Source curve, the BT.1886 shoulder, Reinhard and
+ACES 2 curves, the fill's gain, the outlier hold, compressed sources, Clean
+skies) come from commit c70b2b9 (15 Dec 2026), the last one under Apache 2.0;
+nothing here comes from RUDRA's AGPL-3.0 code (16 Dec 2026 on). Copyright 2026
+FXTD Studios; see RUDRA's LICENSE and NOTICE. Tested against the native core's own
 output (tests/fixtures/rudra_analytic, tests/test_rudra_analytic.py).
 
 Pure numpy, scipy and OpenCV: one frame at a time, (H, W, 3) float SDR codes
@@ -44,7 +49,7 @@ import numpy as np
 __all__ = [
     "SOURCE_CURVES", "SOURCE_CURVE_LABELS", "DEFAULT_SOURCE_CURVE",
     "ClipPeak", "CalibrationPoint", "Region", "RegionBand", "ReferenceFit", "DEFAULT_REGION_BANDS",
-    "AnalyticOptions", "AnalyticResult",
+    "AnalyticOptions", "AnalyticResult", "TemporalClean",
     "baseline_network", "clip_fill", "analytic_master", "parse_clip_peaks", "parse_calibration",
     "fit_reference", "apply_region_ev",
 ]
@@ -59,18 +64,23 @@ _LUMA709 = np.array([0.2126, 0.7152, 0.0722], np.float32)
 _LUMA2020 = np.array([0.2627, 0.6780, 0.0593], np.float64)
 _TINY = np.float32(1e-8)
 
-# The Source picker: (id, label). bt1886 is RUDRA's default since 13 Oct 2026.
-SOURCE_CURVES = ("bt1886", "bt1886_shadows", "aces", "hable", "agx", "camera_log", "clip")
+# The Source picker: (id, label). RUDRA's default is the BT.1886 shoulder since 1.3.3 (30 Nov 2026).
+SOURCE_CURVES = ("bt1886_shoulder", "bt1886", "bt1886_shadows", "aces", "aces2_sdr", "hable", "reinhard", "agx",
+                 "camera_log", "clip")
+# Saved graphs hold these labels: add to them, never rename one.
 SOURCE_CURVE_LABELS = {
+    "bt1886_shoulder": "BT.1886 shoulder (video with a highlight roll-off)",
     "bt1886": "BT.1886 (graded / broadcast video)",
     "bt1886_shadows": "BT.1886 shadows (real HDR blacks)",
     "aces": "ACES (CG / games, ACES tone map)",
+    "aces2_sdr": "ACES 2 (SDR 100 nits, experimental)",
     "hable": "Filmic (Hable)",
+    "reinhard": "Reinhard",
     "agx": "AgX",
     "camera_log": "Camera log through a LUT",
     "clip": "Rec.709, plain clip",
 }
-DEFAULT_SOURCE_CURVE = "bt1886"
+DEFAULT_SOURCE_CURVE = "bt1886_shoulder"
 
 
 # ── 1. the baseline ─────────────────────────────────────────────────────────
@@ -158,7 +168,105 @@ def _bt709_inverse_oetf(v):
 
 
 # The curves that read a source's own codes as the BT.709 video codes they are (RUDRA 1.3, 24 Nov 2026).
-VIDEO_CODE_CURVES = ("bt1886", "bt1886_shadows")
+VIDEO_CODE_CURVES = ("bt1886", "bt1886_shadows", "bt1886_shoulder", "aces2_sdr")
+
+# BT.1886 shoulder (RUDRA 1.3.1): BT.1886 up to SDR code 165; above it the highlight roll-off an ACES-style render
+# put on the video rolled back out, 2^(2 t^3), t = (code - 165) / 90: +2 stops at white.
+SHOULDER_KNEE, SHOULDER_STOPS = np.float32(165.0 / 255.0), np.float32(2.0)
+SHOULDER_HUE_KEEP = np.float32(0.5)     # RUDRA 1.5 row 21b: the share of the brightest channel's lift the others take
+REINHARD_WHITE = 11.2                   # RUDRA 1.5: x (1 + x / W^2) / (1 + x)
+
+# source_curve_tables_1_5.inc: log2 scene-linear of a grey at each 8-bit video code under the ACES 2.0 SDR 100-nit
+# (Rec.709) view, from OpenColorIO's own inverse of that view.
+_ACES2_SDR_LOG2 = np.array([
+    -18.534132, -10.534132, -9.484256, -8.866870, -8.426313, -8.082581, -7.800042, -7.559607,
+    -7.350010, -7.163926, -6.996331, -6.843725, -6.703433, -6.573462, -6.452281, -6.338702,
+    -6.231654, -6.130424, -6.034247, -5.942613, -5.855061, -5.771175, -5.690615, -5.613064,
+    -5.538255, -5.465965, -5.395995, -5.328162, -5.262320, -5.198334, -5.136062, -5.075375,
+    -5.016145, -4.958363, -4.901874, -4.846609, -4.792497, -4.739480, -4.687501, -4.636508,
+    -4.586444, -4.537260, -4.488912, -4.441361, -4.394566, -4.348496, -4.303109, -4.258376,
+    -4.214266, -4.170757, -4.127823, -4.085437, -4.043584, -4.002240, -3.961382, -3.920997,
+    -3.881064, -3.841571, -3.802498, -3.763832, -3.725557, -3.687655, -3.650106, -3.612891,
+    -3.576009, -3.539494, -3.503286, -3.467380, -3.431764, -3.396433, -3.361379, -3.326590,
+    -3.292062, -3.257785, -3.223757, -3.189963, -3.156401, -3.123065, -3.089949, -3.057045,
+    -3.024350, -2.991850, -2.959547, -2.927432, -2.895495, -2.863738, -2.832153, -2.800733,
+    -2.769478, -2.738380, -2.707435, -2.676638, -2.645986, -2.615471, -2.585092, -2.554846,
+    -2.524726, -2.494729, -2.464851, -2.435089, -2.405441, -2.375900, -2.346465, -2.317134,
+    -2.287905, -2.258771, -2.229732, -2.200788, -2.171924, -2.143151, -2.114455, -2.085836,
+    -2.057293, -2.028826, -2.000425, -1.972092, -1.943822, -1.915615, -1.887465, -1.859371,
+    -1.831326, -1.803331, -1.775379, -1.747467, -1.719594, -1.691752, -1.663937, -1.636145,
+    -1.608401, -1.580700, -1.553024, -1.525364, -1.497716, -1.470082, -1.442460, -1.414845,
+    -1.387235, -1.359627, -1.332020, -1.304410, -1.276797, -1.249173, -1.221541, -1.193895,
+    -1.166223, -1.138542, -1.110832, -1.083096, -1.055330, -1.027528, -0.999695, -0.971816,
+    -0.943900, -0.915939, -0.887923, -0.859857, -0.831736, -0.803554, -0.775306, -0.746989,
+    -0.718605, -0.690143, -0.661597, -0.632970, -0.604250, -0.575446, -0.546536, -0.517523,
+    -0.488404, -0.459174, -0.429824, -0.400355, -0.370752, -0.341016, -0.311144, -0.281122,
+    -0.250951, -0.220623, -0.190129, -0.159466, -0.128621, -0.097597, -0.066376, -0.034956,
+    -0.003330, 0.028510, 0.060581, 0.092877, 0.125415, 0.158208, 0.191262, 0.224585,
+    0.258208, 0.292109, 0.326319, 0.360847, 0.395715, 0.430920, 0.466494, 0.502442,
+    0.538777, 0.575520, 0.612691, 0.650301, 0.688377, 0.726934, 0.765994, 0.805583,
+    0.845717, 0.886437, 0.927758, 0.969712, 1.012341, 1.055650, 1.099706, 1.144527,
+    1.190173, 1.236669, 1.284066, 1.332425, 1.381804, 1.432237, 1.483822, 1.536601,
+    1.590680, 1.646129, 1.703037, 1.761532, 1.821679, 1.883659, 1.947571, 2.013607,
+    2.081922, 2.152702, 2.226201, 2.302679, 2.382406, 2.465726, 2.553050, 2.644843,
+    2.741660, 2.844130, 2.953086, 3.069455, 3.194482, 3.329675, 3.477014, 3.639066,
+    3.819396, 4.023012, 4.257030, 4.533090, 4.870314, 5.305249, 5.922082, 6.999995,
+], np.float32)
+
+
+def _shoulder_log2(code):
+    t = np.clip((np.asarray(code, np.float32) - SHOULDER_KNEE) / (np.float32(1.0) - SHOULDER_KNEE), 0.0, 1.0)
+    return (SHOULDER_STOPS * t * t * t).astype(np.float32)
+
+
+def _inverse_bt1886_shoulder(display):
+    code = _bt709_oetf(np.clip(display, 0.0, 0.995))
+    return (np.power(code, 2.4) * np.exp2(_shoulder_log2(code))).astype(np.float32)
+
+
+def _inverse_reinhard(display):
+    d = np.clip(np.asarray(display, np.float64), 0.0, 0.995)
+    a, b = 1.0 / (REINHARD_WHITE * REINHARD_WHITE), 1.0 - d
+    return ((-b + np.sqrt(b * b + 4.0 * a * d)) / (2.0 * a)).astype(np.float32)
+
+
+def _inverse_aces2_sdr(read):
+    pos = np.clip(_bt709_oetf(np.clip(read, 0.0, 1.0)), 0.0, 1.0) * np.float32(255.0)
+    i = np.minimum(pos.astype(np.int64), 254)
+    f = pos - i.astype(np.float32)
+    return np.exp2(_ACES2_SDR_LOG2[i] + (_ACES2_SDR_LOG2[i + 1] - _ACES2_SDR_LOG2[i]) * f).astype(np.float32)
+
+
+def _skin_weight(code):
+    """1 on skin (hue 0-50 degrees, saturation 0.1-0.6 of the video codes), 0 past 10 degrees / 0.05 outside it."""
+    r, g, b = code[..., 0], code[..., 1], code[..., 2]
+    m, n = code.max(-1), code.min(-1)
+    sat = np.where(m > 1e-6, (m - n) / np.maximum(m, 1e-6), 0.0)
+    d = np.maximum(m - n, 1e-9)
+    hue = np.where(m == r, np.mod((g - b) / d, 6.0), np.where(m == g, (b - r) / d + 2.0, (r - g) / d + 4.0)) * 60.0
+    dh = np.where(hue <= 50.0, 0.0, hue - 50.0)
+    dh = np.minimum(dh, 360.0 - hue)
+    ds = np.where(sat < 0.1, 0.1 - sat, np.where(sat > 0.6, sat - 0.6, 0.0))
+    return ((1.0 - _smooth01(dh / 10.0)) * (1.0 - _smooth01(ds / 0.05))).astype(np.float32)
+
+
+def shoulder_hue_keep(sdr, value, own_codes: bool):
+    """RUDRA 1.5 (source_curve.cpp shoulder_hue_keep): on the BT.1886 shoulder each channel above the knee took its
+    own lift, so bright saturated colours slid in hue. Each takes half of the brightest channel's instead (none on
+    skin), then the pixel is set back to the shoulder's own luminance. At or below the knee nothing changes."""
+    c = np.clip(np.asarray(sdr, np.float32), 0.0, 1.0)
+    code = _bt709_oetf(np.clip(_bt709_inverse_oetf(c) if own_codes else srgb_to_linear(c), 0.0, 0.995))
+    on = code.max(-1) > SHOULDER_KNEE
+    if not on.any():
+        return value
+    cc, v = code[on], value[on]
+    a = SHOULDER_HUE_KEEP * (np.float32(1.0) - _skin_weight(cc))
+    w = v * np.exp2(a[:, None] * (_shoulder_log2(cc.max(-1))[:, None] - _shoulder_log2(cc)))
+    y0, y1 = _luma(v), _luma(w)
+    w = w * np.where(y1 > 0, y0 / np.where(y1 > 0, y1, 1.0), 1.0)[:, None]
+    out = np.array(value, np.float32, copy=True)
+    out[on] = np.where((a > 0)[:, None], w, v)
+    return out
 
 
 def _inverse_bt1886(display):
@@ -188,6 +296,12 @@ def _inverse_curve(curve: str, display):
         return _inverse_bt1886(display)
     if curve == "bt1886_shadows":
         return _inverse_bt1886_shadows(display)
+    if curve == "bt1886_shoulder":
+        return _inverse_bt1886_shoulder(display)
+    if curve == "reinhard":
+        return _inverse_reinhard(display)
+    if curve == "aces2_sdr":
+        return _inverse_aces2_sdr(display)
     if curve == "clip":
         return np.clip(display, 0.0, 0.995).astype(np.float32)
     forward = {"hable": _forward_hable, "agx": _forward_agx, "camera_log": _forward_camera_log}[curve]
@@ -262,13 +376,17 @@ def effective_knots(curve: str, extra: Optional[np.ndarray] = None, own_codes: b
 
 
 def baseline_network(sdr: np.ndarray, curve: str = DEFAULT_SOURCE_CURVE,
-                     extra: Optional[np.ndarray] = None, own_codes: bool = False) -> np.ndarray:
-    """The corrected baseline: the inverse of the picked curve (and its calibration), network units."""
+                     extra: Optional[np.ndarray] = None, own_codes: bool = False,
+                     hue_keep: bool = True) -> np.ndarray:
+    """The corrected baseline: the inverse of the picked curve (and its calibration), network units.
+    ``hue_keep``: on the BT.1886 shoulder, bright saturated colours keep their hue (other curves: no effect)."""
     c = np.clip(np.asarray(sdr, np.float32), 0.0, 1.0)
     v = baseline_value(c)
     knots = effective_knots(curve, extra, own_codes)
     if knots is not None:
         v = (v * np.exp2(_curve_correction_log2(c, knots))).astype(np.float32)
+    if hue_keep and curve == "bt1886_shoulder" and np.ndim(c) and c.shape[-1] == 3:
+        v = shoulder_hue_keep(c, v, own_codes)
     return v
 
 
@@ -423,9 +541,33 @@ class ClipFillResult:
 
 
 _SOFT_CODE, _CLIP_CODE = 0.97, 0.995
+
+
+@dataclass(frozen=True)
+class FillTuning:
+    """ClipFillOptions' own constants (clip_fill.hpp, RUDRA 1.5); the artist's inputs are clip_fill's arguments."""
+    soft_code: float = _SOFT_CODE
+    max_partial_ev: float = 4.0
+    smooth_px: float = 0.0              # > 0: a compressed source, the estimate and the gain smoothed near white
+    hue_order: bool = False             # channels clipped together keep the neighbours' ratio
+    partial_lift_shared: bool = True    # with smooth_px: a lift that would reorder a near-white's channels is shared
+    partial_lift_soft_stops: float = 0.05
+    outlier_stops: float = 1.0          # 1.2.7: a partly clipped speck may not outshine its own band by more
+    outlier_sigma_px: float = 8.0
+    chroma_from_stops: float = 3.0      # 1.2.7: a clean pixel this far under the clip lends less of its colour ...
+    chroma_to_stops: float = 6.0        # ... none from here
+    as_gain: bool = True                # 1.5: the fill lifts the Source curve's own baseline (False: a residual)
+
+
+FILL_DEFAULT = FillTuning()
+#: A compressed 8-bit source (JPEG, WebP, H.264, HEVC): clip_fill.cpp lossy_source_clip_options.
+FILL_COMPRESSED = FillTuning(soft_code=0.94, max_partial_ev=1.5, smooth_px=2.0, hue_order=True)
+#: The fill Radiance 4.0 shipped (RUDRA 1.2.3), to reproduce a 4.0 master.
+FILL_4_0 = FillTuning(outlier_stops=0.0, chroma_from_stops=0.0, chroma_to_stops=0.0, as_gain=False)
+_SMOOTH_FLOOR_EV = 1.0
 _LARGE_FRACTION, _LARGE_MAX_EV = 0.005, 1.5
 _SOURCE_MIN_EV, _SOURCE_MAX_NITS = 0.0, 4000.0
-_MAX_PARTIAL_EV, _GLOW_SCALE = 4.0, 0.5
+_GLOW_SCALE = 0.5
 _MARGIN = 40
 
 
@@ -438,10 +580,10 @@ def _sigmoid(x):
     return (1.0 / (1.0 + np.exp(-x))).astype(np.float32)
 
 
-def _clip_weight(code):
+def _clip_weight(code, soft: float = _SOFT_CODE):
     code = np.clip(code, 0.0, 1.0).astype(np.float32)
-    w = _smooth01((code - np.float32(_SOFT_CODE)) / np.float32(_CLIP_CODE - _SOFT_CODE)).astype(np.float32)
-    return np.where(code > _SOFT_CODE, w, np.float32(0.0)).astype(np.float32)
+    w = _smooth01((code - np.float32(soft)) / np.float32(_CLIP_CODE - soft)).astype(np.float32)
+    return np.where(code > np.float32(soft), w, np.float32(0.0)).astype(np.float32)
 
 
 def _luma(v):
@@ -534,12 +676,76 @@ def fill_missing(planes: np.ndarray, weight: np.ndarray, relax_iterations: int =
     return relax(planes, miss, relax_iterations)
 
 
-def _reconstruct_crop(sdr, peaks, frame):
+def _weighted_smooth(v, weight, sigma):
+    """A normalised Gaussian over the pixels of weight > 0 only; the others untouched (clip_fill.cpp)."""
+    num = _gaussian_clamp((v * weight).astype(np.float32), sigma)
+    den = _gaussian_clamp(weight.astype(np.float32), sigma)
+    ok = (weight > 0) & (den > 1e-6)
+    return np.where(ok, num / np.where(ok, den, 1.0), v).astype(np.float32)
+
+
+def _lowest(v):
+    """The index of the smallest channel, the first on a tie."""
+    return np.argmin(v, axis=-1)
+
+
+def _compressed_denoised(sdr, sigma):
+    """clip_fill.cpp lossy_denoised: the chroma smoothed over sigma, the luma per pixel. Where a channel runs past
+    0 or 1 and clamping it alone would give the pixel another lowest channel, the whole chroma comes in instead."""
+    s = np.asarray(sdr, np.float32)
+    y = _luma(s)
+    cr = _gaussian_clamp(s[..., 0] - y, sigma)
+    cb = _gaussian_clamp(s[..., 2] - y, sigma)
+    r, b = y + cr, y + cb
+    g = (y - _LUMA709[0] * r - _LUMA709[2] * b) / _LUMA709[1]
+    c = np.stack([r, g, b], -1).astype(np.float32)
+    yy = np.clip(y, 0.0, 1.0)[..., None]
+    over, under = c > 1.0, c < 0.0
+    t = np.where(over, (1.0 - yy) / np.where(over, c - yy, 1.0), np.where(under, yy / np.where(under, yy - c, 1.0), 1.0))
+    t = np.minimum(t.min(-1), 1.0)
+    clamped = np.clip(c, 0.0, 1.0)
+    pull = (t < 1.0) & (_lowest(clamped) != _lowest(s))
+    c = np.where(pull[..., None], yy + t[..., None] * (c - yy), c)
+    return np.clip(c, 0.0, 1.0).astype(np.float32)
+
+
+def _settle_gain(gain, b, t, wc, cls, classify, tune):
+    """The end of clip_fill.cpp reconstruct_crop for a compressed source: each channel's target smoothed over its
+    touched neighbours, its lift and darkening shared where they would reorder the pixel's channels."""
+    touched = cls != 0
+    wt = np.where(touched[..., None], np.where((cls == 2)[..., None], np.float32(1.0), wc), np.float32(0.0))
+    lift, dark = np.zeros_like(gain), np.zeros_like(gain)
+    lb = np.log2(np.maximum(b, _TINY))
+    lt = np.where(wt > 0, np.log2(np.maximum(t, _TINY)), np.float32(0.0)).astype(np.float32)
+    for c in range(3):
+        ls = _weighted_smooth(lt[..., c], wt[..., c], tune.smooth_px)
+        gc = np.maximum(lt[..., c] + wt[..., c] * (ls - lt[..., c]) - lb[..., c], -np.float32(_SMOOTH_FLOOR_EV))
+        on = wt[..., c] > 0
+        lift[..., c] = np.where(on, np.maximum(gc, 0.0), gain[..., c])
+        dark[..., c] = np.where(on, np.minimum(gc, 0.0), 0.0)
+    lc = np.float32(2.4) * np.log2(np.maximum(classify, np.float32(1.0 / 4096.0)))
+    f = lc + lift + dark
+    lo0, wtot = _lowest(lc), wt.sum(-1)
+    reorders = _lowest(f) != lo0
+    ok = reorders & (wtot > 0)
+    mean = lambda x: np.where(ok, (wt * x).sum(-1) / np.where(ok, wtot, 1.0), 0.0)  # noqa: E731
+    share = np.where(ok & (cls == 1) & tune.partial_lift_shared, 1.0, 0.0)
+    if tune.partial_lift_soft_stops > 0:
+        margin = np.maximum(np.take_along_axis(f, lo0[..., None], -1)[..., 0] - f.min(-1), 0.0)
+        share = share * _smooth01(margin / tune.partial_lift_soft_stops)
+    up = (1.0 - share)[..., None] * lift + share[..., None] * mean(lift)[..., None]
+    return (up + np.where(reorders[..., None], mean(dark)[..., None], dark)).astype(np.float32)
+
+
+def _reconstruct_crop(sdr, peaks, frame, tune: FillTuning = FILL_DEFAULT):
     from scipy import ndimage
+    classify = np.asarray(sdr, np.float32)          # what clipped is read from the frame's own codes
+    if tune.smooth_px > 0:
+        sdr = _compressed_denoised(sdr, tune.smooth_px)
     h, w, _ = sdr.shape
     n = h * w
     total = frame["pixels"]
-    wc = _clip_weight(sdr)                                   # (h, w, 3)
+    wc = _clip_weight(classify, tune.soft_code)              # (h, w, 3)
     touched_any = (wc > 0).any(-1)
     work = _distance(touched_any) <= _MARGIN
     b = np.where(work[..., None], baseline_value(np.clip(sdr, 0, 1)), np.float32(0.0)).astype(np.float32)
@@ -555,16 +761,38 @@ def _reconstruct_crop(sdr, peaks, frame):
     if n_partial > 0:
         clean = (cls == CLEAN) & work
         ly = np.log2(np.maximum(_luma(b), _TINY))
-        q = np.where(clean[None], (np.log2(np.maximum(b, _TINY)) - ly[..., None]).transpose(2, 0, 1), 0.0).astype(np.float32)
+        keep_c = np.float32(1.0)
+        if tune.chroma_to_stops > tune.chroma_from_stops:   # a clean pixel far darker than the clip says little of its hue
+            gap = np.log2(np.maximum(baseline_value(np.float32(_CLIP_CODE)), _TINY)) - ly
+            keep_c = np.clip(1.0 - (gap - tune.chroma_from_stops) / (tune.chroma_to_stops - tune.chroma_from_stops),
+                             0.0, 1.0).astype(np.float32)[..., None]
+        q = np.where(clean[None], (keep_c * (np.log2(np.maximum(b, _TINY)) - ly[..., None])).transpose(2, 0, 1),
+                     0.0).astype(np.float32)
         q = fill_missing(q, clean.astype(np.float32)).transpose(1, 2, 0)
         part = cls == PARTIAL
         kept = (1.0 - wc.astype(np.float64))
         lb = np.log2(np.maximum(b, _TINY)).astype(np.float64)
         est = (kept * (lb - q)).sum(-1) / np.maximum(kept.sum(-1), 1e-12)
-        lift = np.clip(est[..., None] + q - lb, 0.0, _MAX_PARTIAL_EV) * wc
-        upd = (b.astype(np.float64) * np.exp2(lift)).astype(np.float32)
+        if tune.smooth_px > 0:
+            est = _weighted_smooth(np.where(part, est, 0.0).astype(np.float32),
+                                   np.where(part, kept.sum(-1), 0.0).astype(np.float32), tune.smooth_px).astype(np.float64)
         sel = part[..., None] & (wc != 0)
+        lift = np.clip(est[..., None] + q - lb, 0.0, tune.max_partial_ev) * wc
+        if tune.outlier_stops > 0 and tune.outlier_sigma_px > 0:   # a speck may not outshine its own band
+            lf = np.where(sel, lift, 0.0).astype(np.float32)
+            for c in range(3):
+                cap = _weighted_smooth(lf[..., c], sel[..., c].astype(np.float32), tune.outlier_sigma_px)
+                lift[..., c] = np.minimum(lift[..., c], cap + np.float32(tune.outlier_stops))
+        upd = (b.astype(np.float64) * np.exp2(lift)).astype(np.float32)
         t = np.where(sel, upd, t)
+        if tune.hue_order:                          # channels clipped together: the neighbours' ratio between them
+            qs = np.where(wc > 0, q, np.inf)
+            ref = np.argmin(qs, axis=-1)[..., None]
+            lref = np.log2(np.maximum(np.take_along_axis(t, ref, -1).astype(np.float64), float(_TINY)))
+            want = lref + q - np.take_along_axis(q, ref, -1)
+            l2 = np.clip(want - lb, 0.0, tune.max_partial_ev) * np.minimum(wc, np.take_along_axis(wc, ref, -1))
+            other = sel & (np.arange(3) != ref)
+            t = np.where(other, np.maximum(t, (b.astype(np.float64) * np.exp2(l2)).astype(np.float32)), t)
 
     # Stages 2 and 3: fully clipped regions.
     if n_full > 0:
@@ -667,13 +895,16 @@ def _reconstruct_crop(sdr, peaks, frame):
     gain = np.zeros((h, w, 3), np.float32)
     up = work[..., None] & (t > b)
     gain[up] = (np.log2(np.maximum(t, _TINY)) - np.log2(np.maximum(b, _TINY)))[up]
+    if tune.smooth_px > 0:
+        gain = _settle_gain(gain, b, t, wc, cls, classify, tune)
     res.gain_log2 = gain
     return res
 
 
-def reconstruct_clipped(sdr: np.ndarray, peaks: Sequence[ClipPeak] = ()) -> ClipFillResult:
+def reconstruct_clipped(sdr: np.ndarray, peaks: Sequence[ClipPeak] = (),
+                        tune: FillTuning = FILL_DEFAULT) -> ClipFillResult:
     h, w, _ = sdr.shape
-    wc = _clip_weight(sdr)
+    wc = _clip_weight(sdr, tune.soft_code)
     hit = (wc > 0).any(-1)
     if not hit.any():
         return ClipFillResult(None)
@@ -681,7 +912,7 @@ def reconstruct_clipped(sdr: np.ndarray, peaks: Sequence[ClipPeak] = ()) -> Clip
     y0, y1 = max(0, ys.min() - _MARGIN), min(h - 1, ys.max() + _MARGIN)
     x0, x1 = max(0, xs.min() - _MARGIN), min(w - 1, xs.max() + _MARGIN)
     frame = {"pixels": h * w, "x0": int(x0), "y0": int(y0), "width": w, "height": h}
-    part = _reconstruct_crop(sdr[y0:y1 + 1, x0:x1 + 1], peaks, frame)
+    part = _reconstruct_crop(sdr[y0:y1 + 1, x0:x1 + 1], peaks, frame, tune)
     for r in part.regions:
         r.x += int(x0); r.y += int(y0)
     gain = np.zeros((h, w, 3), np.float32)
@@ -723,16 +954,18 @@ def near_clip_detail(sdr: np.ndarray, gain: float, sigma: float = 6.0, frm: floa
 class _Fields:
     residual: np.ndarray        # (H, W, 3)
     highlight: np.ndarray       # (H, W)
+    gain: Optional[np.ndarray] = None   # (H, W, 3) log2 over the gate, on composite()'s own baseline (RUDRA 1.5)
 
 
 def clip_fill(sdr: np.ndarray, peaks: Sequence[ClipPeak] = (), detail_gain: float = 1.0,
-              enabled: bool = True):
-    """The fill as composite fields (clip_fill_fields): a residual and a highlight mask. Returns (fields, info)."""
+              enabled: bool = True, tune: FillTuning = FILL_DEFAULT):
+    """The fill as composite fields (clip_fill_fields): a gain (or, as in 4.0, a residual) and a highlight mask.
+    Returns (fields, info)."""
     h, w, _ = sdr.shape
     fields = _Fields(np.zeros((h, w, 3), np.float32), np.zeros((h, w), np.float32))
     if not enabled:
         return fields, ClipFillResult(None)
-    info = reconstruct_clipped(sdr, peaks)
+    info = reconstruct_clipped(sdr, peaks, tune)
     det = near_clip_detail(sdr, detail_gain)
     if info.gain_log2 is None and det is None:
         return fields, info
@@ -746,11 +979,14 @@ def clip_fill(sdr: np.ndarray, peaks: Sequence[ClipPeak] = (), detail_gain: floa
     gate = np.maximum.reduce([_sigmoid((y - np.float32(0.82)) * np.float32(24.0)),
                               _sigmoid((np.float32(0.10) - y) * np.float32(24.0)),
                               np.full_like(y, 1e-6)])
+    fields.highlight = changed.astype(np.float32)
+    if tune.as_gain:
+        fields.gain = (gain / gate[..., None]).astype(np.float32)
+        return fields, info
     base = baseline_value(code)
     target = base * np.exp2(gain)
     resid = (np.log1p(target * np.float32(LOG_SCALE)) - np.log1p(base * np.float32(LOG_SCALE))) / gate[..., None]
     fields.residual = np.where((gain != 0) & changed[..., None], resid, np.float32(0.0)).astype(np.float32)
-    fields.highlight = changed.astype(np.float32)
     return fields, info
 
 
@@ -813,10 +1049,10 @@ def region_weights(y, r: Optional[Region]):
 
 def composite(sdr, fields: _Fields, curve: str, strength: float = 1.0, mode: str = "all",
               region: Optional[Region] = None, extra_knots: Optional[np.ndarray] = None,
-              limit: Optional[np.ndarray] = None, own_codes: bool = False) -> np.ndarray:
+              limit: Optional[np.ndarray] = None, own_codes: bool = False, hue_keep: bool = True) -> np.ndarray:
     """``limit`` (H, W) in [0, 1]: where the reconstruction may act; 0 is the baseline, bit for bit."""
     c = np.clip(np.asarray(sdr, np.float32), 0.0, 1.0)
-    base = baseline_network(c, curve, extra_knots, own_codes)
+    base = baseline_network(c, curve, extra_knots, own_codes, hue_keep)
     y = _luma(c)
     hp = _sigmoid((y - np.float32(0.82)) * np.float32(24.0))
     sp = _sigmoid((np.float32(0.10) - y) * np.float32(24.0))
@@ -828,6 +1064,9 @@ def composite(sdr, fields: _Fields, curve: str, strength: float = 1.0, mode: str
     log_ceiling = np.float32(math.log1p(MAX_HDR * LOG_SCALE))
     pred_log = np.clip(np.log1p(base * np.float32(LOG_SCALE)) + fields.residual * gate[..., None], 0.0, log_ceiling)
     pred = (np.expm1(pred_log) / np.float32(LOG_SCALE)).astype(np.float32)
+    if fields.gain is not None:
+        lit = np.clip(pred * np.exp2(fields.gain * gate[..., None]), 0.0, np.float32(MAX_HDR)).astype(np.float32)
+        pred = np.where(fields.gain != 0, lit, pred)
     rec = fields.highlight
     if limit is not None:
         rec = (rec * np.clip(np.asarray(limit, np.float32), 0.0, 1.0)).astype(np.float32)
@@ -892,13 +1131,18 @@ def _cv_ksize(sigma):
     return int(round(sigma * 4.0 * 2.0 + 1.0)) | 1
 
 
-def carry_source_chroma(nits, sdr, knee=0.99, softness=0.01, sigma=2.0):
+def carry_source_chroma(nits, sdr, knee=0.99, softness=0.01, sigma=2.0, knots=None):
+    """``knots`` (anchor_target_knots; RUDRA 1.3.1): the source's colour read per channel through the Source curve, as
+    its level is. None reads it as sRGB: under BT.1886 that took 13 % of the saturation from the mid-tones and 41 %
+    from the shadows."""
     import cv2
     s = np.asarray(sdr, np.float64)
     ramp = _ramp(s.max(-1), knee, softness).astype(np.float32)
     k = _cv_ksize(sigma)
     blurred = cv2.GaussianBlur(ramp, (k, k), sigma, borderType=cv2.BORDER_REPLICATE).astype(np.float32)
     source = _srgb_to_linear_d(s) * DIFFUSE_WHITE_NITS
+    if knots is not None:
+        source = source * np.exp2(_curve_correction_log2(s, knots).astype(np.float64))
     kk = ((nits * _LUMA2020).sum(-1) + 1e-6) / ((source * _LUMA2020).sum(-1) + 1e-6)
     keep = (np.float32(1.0) - blurred).astype(np.float64)
     out = source * (kk * keep)[..., None] + nits * blurred.astype(np.float64)[..., None]
@@ -982,6 +1226,48 @@ def apply_region_ev(nits: np.ndarray, bands: Sequence[RegionBand], softness_stop
     return np.clip(px, 0.0, ceiling_nits)
 
 
+# ── Clean skies (RUDRA 1.5, clean_skies.cpp) ────────────────────────────────
+CLEAN_TAU_CODES, CLEAN_RADIUS_1920 = 1.5, 16
+CLEAN_TEMPORAL, CLEAN_SIGMA_CODES = 0.5, 1.5
+
+
+def is_eight_bit(sdr) -> bool:
+    """Whether every value of the frame is an 8-bit code (k / 255): only such a frame has 8-bit steps to smooth."""
+    return _as_codes(np.asarray(sdr, np.float32)[..., :3]) is not None
+
+
+def deband_sdr(sdr: np.ndarray) -> np.ndarray:
+    """An 8-bit SDR's steps smoothed where the picture moves by less than 1.5 codes; edges and texture stay."""
+    import cv2
+    x = np.asarray(sdr, np.float64)
+    r = max(2, int(math.floor(CLEAN_RADIUS_1920 * x.shape[1] / 1920.0 + 0.5)))
+    pad = np.pad(x, ((r, r), (r, r), (0, 0)), mode="symmetric")     # the edge pixel repeated, for any distance
+    m = cv2.boxFilter(pad, -1, (2 * r + 1, 2 * r + 1), normalize=True)[r:-r, r:-r]
+    d = m - x
+    a = np.clip(1.0 - np.abs(d) * 255.0 / CLEAN_TAU_CODES, 0.0, 1.0)
+    return np.clip(x + d * a * a, 0.0, 1.0).astype(np.float32)
+
+
+class TemporalClean:
+    """The light frame-to-frame denoise of a compressed 8-bit movie; reset() at a cut."""
+
+    def __init__(self):
+        self._prev: Optional[np.ndarray] = None
+
+    def reset(self) -> None:
+        self._prev = None
+
+    def apply(self, sdr: np.ndarray) -> np.ndarray:
+        x = np.asarray(sdr, np.float64)
+        if self._prev is None or self._prev.shape != x.shape:
+            self._prev = x
+            return np.asarray(sdr, np.float32)
+        d = (x - self._prev) * 255.0 / CLEAN_SIGMA_CODES
+        y = np.clip(self._prev + (x - self._prev) * (1.0 - CLEAN_TEMPORAL * np.exp(-d * d)), 0.0, 1.0)
+        self._prev = y
+        return y.astype(np.float32)
+
+
 # ── the whole route ─────────────────────────────────────────────────────────
 @dataclass
 class AnalyticOptions:
@@ -1003,6 +1289,15 @@ class AnalyticOptions:
     # The SDR holds the source's own codes, as every ComfyUI image does (RUDRA 1.3): BT.1886 reads them as
     # video codes. False reproduces the RUDRA command line's video path, which the golden fixtures come from.
     own_codes: bool = True
+    # RUDRA 1.3.1 to 1.5.
+    clean_skies: bool = True            # an 8-bit frame debanded before the Source curve; no effect on a deeper one
+    compressed_source: bool = False     # a JPEG or H.264 / HEVC source: the fill smooths its noise near white
+    shoulder_hue_keep: bool = True      # the BT.1886 shoulder keeps bright colours' hue
+    legacy_4_0: bool = False            # Radiance 4.0's master: its fill, its sRGB-read colour, no Clean skies
+
+    @property
+    def tuning(self) -> FillTuning:
+        return FILL_4_0 if self.legacy_4_0 else FILL_COMPRESSED if self.compressed_source else FILL_DEFAULT
 
 
 @dataclass
@@ -1040,27 +1335,36 @@ def curve_correction(opt: "AnalyticOptions"):
             f"calibration: {len(pts)} anchors, piecewise-linear in log2 between them, flat outside")
 
 
-def analytic_master(sdr: np.ndarray, opt: AnalyticOptions = AnalyticOptions()) -> AnalyticResult:
+def analytic_master(sdr: np.ndarray, opt: AnalyticOptions = AnalyticOptions(),
+                    temporal: Optional[TemporalClean] = None) -> AnalyticResult:
+    """One frame's master. ``temporal``: a compressed movie's TemporalClean, carried from frame to frame."""
     sdr = np.nan_to_num(np.asarray(sdr, np.float32)[..., :3], nan=0.0, posinf=1.0, neginf=0.0)
     if opt.source_curve not in SOURCE_CURVES:
         raise ValueError(f"unknown source curve {opt.source_curve!r}")
     if opt.region is not None and opt.region.error():
         raise ValueError(opt.region.error())
+    if opt.clean_skies and not opt.legacy_4_0 and is_eight_bit(sdr):
+        sdr = deband_sdr(sdr)
+        if temporal is not None:
+            sdr = temporal.apply(sdr)
+    elif temporal is not None:
+        temporal.reset()                # a frame it did not clean: the next one starts again, never across the gap
+    hue_keep = opt.shoulder_hue_keep and not opt.legacy_4_0
     extra, note = curve_correction(opt)
-    fields, info = clip_fill(sdr, opt.clip_peaks, opt.highlight_detail, opt.clip_fill)
+    fields, info = clip_fill(sdr, opt.clip_peaks, opt.highlight_detail, opt.clip_fill, opt.tuning)
     net = composite(sdr, fields, opt.source_curve, opt.strength, region=opt.region, extra_knots=extra,
-                    limit=opt.limit, own_codes=opt.own_codes)
+                    limit=opt.limit, own_codes=opt.own_codes, hue_keep=hue_keep)
     mattes = None
     if opt.mattes:
-        base = baseline_network(np.clip(sdr, 0.0, 1.0), opt.source_curve, extra, opt.own_codes)
+        base = baseline_network(np.clip(sdr, 0.0, 1.0), opt.source_curve, extra, opt.own_codes, hue_keep)
         mattes = reconstruction_mattes(sdr, fields, net, base, opt.strength, region=opt.region, limit=opt.limit)
         mattes.settings = _settings_of(opt)
     nits = net.astype(np.float64) * 10000.0
+    knots = anchor_target_knots(opt.source_curve, extra, opt.own_codes)
     if opt.anchor:
-        nits = anchor_to_sdr(nits, sdr, opt.anchor_knee, 0.04,
-                             anchor_target_knots(opt.source_curve, extra, opt.own_codes))
+        nits = anchor_to_sdr(nits, sdr, opt.anchor_knee, 0.04, knots)
     if opt.carry_chroma:
-        nits = carry_source_chroma(nits, sdr)
+        nits = carry_source_chroma(nits, sdr, knots=None if opt.legacy_4_0 else knots)
     if opt.settle_grain:
         nits = settle_highlight_grain(nits, sdr, opt.anchor_knee)
     if opt.exposure_ev:
@@ -1219,7 +1523,8 @@ def _settings_of(opt: "AnalyticOptions") -> dict:
             "exposure_ev": float(opt.exposure_ev), "region": None if opt.region is None else vars(opt.region).copy(),
             "calibration": [[p.code, p.nits] for p in opt.calibration] if opt.reference is None else [],
             "reference": opt.reference is not None, "limited": opt.limit is not None,
-            "own_codes": bool(opt.own_codes)}
+            "own_codes": bool(opt.own_codes),
+            "clean_skies": bool(opt.clean_skies and not opt.legacy_4_0), "compressed_source": bool(opt.compressed_source)}
 
 
 def classify_pixels(sdr, reconstruction, baseline, generated=None):

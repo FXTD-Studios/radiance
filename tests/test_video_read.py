@@ -293,6 +293,19 @@ def test_a_truncated_file_raises_instead_of_returning_a_short_clip(tmp_path, pro
         V.decode(str(broken))
 
 
+def test_a_truncated_faststart_file_raises_too(tmp_path, prores422):
+    """With the index first, half a file opens and ffmpeg exits 0; it came back short, without a word."""
+    whole, broken = tmp_path / "fast.mov", tmp_path / "cut.mov"
+    subprocess.run([V.require_ffmpeg(), "-y", "-v", "error", "-i", str(prores422), "-c", "copy",
+                    "-movflags", "+faststart", str(whole)], check=True)
+    frames, info = V.decode(str(whole))
+    assert len(frames) == info.frames
+    data = whole.read_bytes()
+    broken.write_bytes(data[: int(len(data) * 0.55)])
+    with pytest.raises(V.VideoTruncatedError, match="cut off"):
+        V.decode(str(broken))
+
+
 def test_ffmpeg_stderr_reaches_the_caller(tmp_path):
     junk = tmp_path / "corrupt.mov"
     junk.write_bytes(os.urandom(50_000))
