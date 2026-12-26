@@ -305,8 +305,8 @@ class RadianceDepthMapGenerator:
                 depth.unsqueeze(1), size=(orig_h, orig_w), mode="bicubic", align_corners=False,
             ).squeeze(1)
             flat = depth.flatten(1)
-            means[a:b] = flat.mean(dim=1).double().cpu()
-            stds[a:b] = flat.std(dim=1).double().cpu()
+            means[a:b] = flat.mean(dim=1).cpu().double()
+            stds[a:b] = flat.std(dim=1).cpu().double()
             depth_cpu[a:b] = depth.cpu()
             del x, depth, flat
             if is_video and (b // 10) > (done // 10):

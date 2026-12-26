@@ -204,50 +204,37 @@ def test_a_verified_aces_download_is_installed(tmp_path, monkeypatch):
 
 # ── Whisper (B18) ───────────────────────────────────────────────────────────
 
-def _whisper_cli(tmp_path, monkeypatch, allow, cached):
+def _whisper(tmp_path, monkeypatch, allow, cached=None):
+    """audio, and the models a stand-in openai-whisper was asked to load."""
+    import types
     from radiance.nodes.pipeline import audio
     monkeypatch.setenv("RADIANCE_ALLOW_DOWNLOADS", "1" if allow else "0")
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
-    monkeypatch.setitem(__import__("sys").modules, "whisper", None)   # the CLI alone
     if cached:
         (tmp_path / "whisper").mkdir()
-        (tmp_path / "whisper" / "base.pt").write_bytes(b"w")
-    ran = []
-
-    def fake_run(cmd, **kw):
-        ran.append(cmd)
-        raise FileNotFoundError
-
-    monkeypatch.setattr(audio.subprocess, "run", fake_run)
-    return audio, ran
+        (tmp_path / "whisper" / cached).write_bytes(b"w")
+    loaded = []
+    model = types.SimpleNamespace(transcribe=lambda path, **kw: {"text": "hi", "segments": []})
+    fake = types.SimpleNamespace(load_model=lambda size: loaded.append(size) or model,
+                                 _MODELS={"base": "https://x/base.pt", "large": "https://x/large-v3.pt"})
+    monkeypatch.setitem(__import__("sys").modules, "whisper", fake)
+    return audio, loaded
 
 
 def test_whisper_does_not_download_without_consent(tmp_path, monkeypatch):
-    audio, ran = _whisper_cli(tmp_path, monkeypatch, allow=False, cached=False)
+    audio, loaded = _whisper(tmp_path, monkeypatch, allow=False)
     with pytest.raises(RuntimeError, match="downloads are off"):
-        audio._transcribe_whisper_cli("a.wav", "base", "auto")
-    assert ran == []
+        audio._transcribe_local_whisper("a.wav", "base", "auto")
+    assert loaded == []
 
 
-def test_cached_whisper_weights_need_no_consent(tmp_path, monkeypatch):
-    audio, ran = _whisper_cli(tmp_path, monkeypatch, allow=False, cached=True)
-    audio._transcribe_whisper_cli("a.wav", "base", "auto")
-    assert len(ran) == 1
+@pytest.mark.parametrize("size, cached_as", [("base", "base.pt"), ("large", "large-v3.pt")])
+def test_cached_whisper_weights_need_no_consent(tmp_path, monkeypatch, size, cached_as):
+    audio, loaded = _whisper(tmp_path, monkeypatch, allow=False, cached=cached_as)
+    assert audio._transcribe_local_whisper("a.wav", size, "auto")[0] == "hi" and loaded == [size]
 
 
 def test_whisper_downloads_by_default(tmp_path, monkeypatch):
-    audio, ran = _whisper_cli(tmp_path, monkeypatch, allow=True, cached=False)
-    audio._transcribe_whisper_cli("a.wav", "base", "auto")
-    assert len(ran) == 1
-
-
-@pytest.mark.parametrize("size, cached_as", [("large", "large-v3.pt"), ("large-v3", "large-v3.pt"),
-                                             ("medium", "medium.pt")])
-def test_whisper_cli_finds_cached_weights_under_their_release_name(tmp_path, monkeypatch, size, cached_as):
-    # whisper caches "large" as large-v3.pt; 4.0 beta looked for large.pt
-    # when only the CLI was installed and refused a model it already had.
-    audio, ran = _whisper_cli(tmp_path, monkeypatch, allow=False, cached=False)
-    (tmp_path / "whisper").mkdir()
-    (tmp_path / "whisper" / cached_as).write_bytes(b"w")
-    audio._transcribe_whisper_cli("a.wav", size, "auto")
-    assert len(ran) == 1
+    audio, loaded = _whisper(tmp_path, monkeypatch, allow=True)
+    audio._transcribe_local_whisper("a.wav", "base", "auto")
+    assert loaded == ["base"]

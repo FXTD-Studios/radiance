@@ -219,11 +219,6 @@ def _srgb_encode_display(t: "torch.Tensor") -> "torch.Tensor":
     return out
 
 
-def _reveal_allowed() -> bool:
-    """True when this machine has opted in to Deliver's "Reveal folder" (RADIANCE_ALLOW_REVEAL=1)."""
-    return os.environ.get("RADIANCE_ALLOW_REVEAL", "").strip().lower() in ("1", "true", "yes", "on")
-
-
 def _note(warnings: list, message: str) -> None:
     """Record something the operator asked for that did not happen.
 
@@ -1065,28 +1060,7 @@ async def radiance_deliver_endpoint(request):
                     "warnings": list(warnings),
                 }
                 _write_json_atomic(os.path.splitext(path)[0] + "_meta.json", meta)
-                
-                # Reveal Folder Hook. Launching the OS file manager is opt-in for the
-                # machine (RADIANCE_ALLOW_REVEAL=1), not just the request: a delivery
-                # request alone never makes the server start a program.
-                if settings.get('reveal_folder', False) and not _reveal_allowed():
-                    # Logged, not a delivery warning: the Viewer's Launch Folder box is
-                    # on by default, so a warning would ride on every export.
-                    logger.info("[Deliver] Launch Folder is off on this machine; set "
-                                "RADIANCE_ALLOW_REVEAL=1 before starting ComfyUI to turn it on.")
-                elif settings.get('reveal_folder', False):
-                    import platform, subprocess
-                    try:
-                        p = os.path.abspath(output_path)
-                        if platform.system() == "Windows":
-                            os.startfile(p)
-                        elif platform.system() == "Darwin":
-                            subprocess.Popen(["open", p])
-                        else:
-                            subprocess.Popen(["xdg-open", p])
-                    except Exception as e:
-                        logger.error(f"Launch folder failed: {e}")
-                    
+
             except Exception as e:
                 logger.error(f"Sidecar generation failed: {e}")
                 _note(warnings, f"A sidecar step failed: {type(e).__name__}: {e}")

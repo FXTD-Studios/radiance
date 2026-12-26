@@ -37,8 +37,9 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Operating System :: OS Independent",
-    "Environment :: GPU :: NVIDIA CUDA",
-    "Environment :: GPU :: Apple Metal",
+    # No "Environment :: GPU" classifiers: ComfyUI's Manager compares the whole text ("GPU :: Apple Metal") with
+    # "Metal" or "CUDA" and reports a conflict on every machine (Comfy-Org/ComfyUI_frontend #15364, #17428).
+    # Radiance runs on CUDA, Metal and the CPU, so it declares no accelerator limit.
     "Topic :: Scientific/Engineering :: Image Processing",
     "Topic :: Multimedia :: Video",
     "Intended Audience :: Developers",

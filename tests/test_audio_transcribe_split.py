@@ -17,7 +17,8 @@ _LONG = ("alpha bravo charlie delta echo foxtrot golf hotel india juliet "
 
 def _transcribe(monkeypatch, segments, max_chars, include_timings=True):
     monkeypatch.setattr(audio, "_validate_audio_path", lambda p: str(p))
-    monkeypatch.setattr(audio, "_transcribe_whisper_cli",
+    monkeypatch.setattr(audio, "HAS_WHISPER", True)
+    monkeypatch.setattr(audio, "_transcribe_local_whisper",
                         lambda *a, **k: (" ".join(s["text"] for s in segments), segments))
     _text, seg_json, n, report = audio.RadianceAudioTranscribe().transcribe(
         "x.wav", "whisper_cli", "base", "auto",
@@ -59,3 +60,26 @@ def test_short_segments_and_untimed_output_are_unchanged(monkeypatch):
     assert out[1]["start"] == pytest.approx(1.0) and out[-1]["end"] == pytest.approx(9.0)
     untimed = _transcribe(monkeypatch, [dict(s) for s in segs], 30, include_timings=False)
     assert all(set(c) == {"text"} for c in untimed)
+
+
+def test_audio_is_uploaded_only_when_openai_is_picked(monkeypatch):
+    sent = []
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-env")
+    monkeypatch.setenv("AWS_SECRET", "not-yours")
+    monkeypatch.setattr(audio, "HAS_WHISPER", False)
+    monkeypatch.setattr(audio, "_validate_audio_path", lambda p: str(p))
+    monkeypatch.setattr(audio, "_transcribe_openai_api", lambda f, m, key, lang: sent.append(key) or ("hi", []))
+    run = audio.RadianceAudioTranscribe().transcribe
+    for backend in ("Auto", "local_whisper", "whisper_cli"):
+        assert "not installed" in run("x.wav", backend, "base", "auto")[3]
+    assert sent == []
+    assert run("x.wav", "openai_api", "base", "auto")[0] == "hi" and sent == ["sk-env"]
+    assert "must name an OpenAI key" in run("x.wav", "openai_api", "base", "auto", openai_api_key_env="AWS_SECRET")[3]
+    assert sent == ["sk-env"]
+
+
+def test_a_key_typed_into_the_node_is_not_used_or_repeated(monkeypatch):
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setattr(audio, "_validate_audio_path", lambda p: str(p))
+    report = audio.RadianceAudioTranscribe().transcribe("x.wav", "openai_api", "base", "auto", openai_api_key="sk-typed")[3]
+    assert "is not used any more" in report and "sk-typed" not in report and "Set the OPENAI_API_KEY" in report

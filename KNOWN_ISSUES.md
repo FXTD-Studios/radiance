@@ -104,8 +104,8 @@ These parts of the release gate need checks that cannot run in CI:
   plausible, not recovered. RUDRA checked v5 mostly on its analytic route
   (`condition` `bt1886`); its own notes say the sky can still shift slightly
   where windows join and it can invent a sun or flare in a plain sky, so review
-  every frame. Radiance runs RUDRA 1.3's finish; it does not have RUDRA 1.2.5's
-  lower-memory mode, so a card under 16 GB may run out of memory. The 12 Nov
+  every frame. Radiance runs RUDRA 1.3's finish with 1.5's settled
+  weight and checks; it does not have RUDRA's lower-memory modes, so a card under 16 GB may run out of memory. The 12 Nov
   research build (`region_model` v4 research) is kept for old graphs and never
   downloaded.
 
@@ -229,7 +229,7 @@ radius, preserves known foreground/background regions and refines the band.
 
 ## Viewer: remaining (phase 3)
 
-- **No HDR output.** The canvas is SDR (sRGB or Display P3, 8-bit, dithered). A Rec.2100 PQ / HLG canvas needs a float16 HDR drawing buffer in both the WebGL and the 2D compositing canvas; browser support is still settling and it cannot be verified without an HDR display. Use HDR Monitor or an external HDR display for HDR review.
+- **No HDR output.** The canvas is SDR (sRGB or Display P3, 8-bit, dithered). A Rec.2100 PQ / HLG canvas needs a float16 HDR drawing buffer in both the WebGL and the 2D compositing canvas; browser support is still settling and it cannot be verified without an HDR display. Use HDR Monitor or an external HDR display for HDR review. *Planned fix (4.1):* true HDR on the WebGPU backend in Chrome/Edge 129+. When `(dynamic-range: high)` matches, the canvas is configured as `rgba16float` with `toneMapping: { mode: "extended" }`, so values above SDR white show as HDR instead of being clipped. The WGSL output stage must then skip its automatic ACES tone map above 1.0 (it stays for the Rec.709, Filmic, Reinhard and ACES views), and grain must stop clamping to 0..1. False colour and zebra stay SDR. 203 nits maps to 1.0, with a Display peak setting because browsers cannot report the headroom. Save frame needs an SDR render, and the canvas is reconfigured when the window moves to another display. WebGL has no equivalent, and WebGPU stays opt-in, so this reaches only people who switch to WebGPU.
 - **Compare B side.** It is the node's display-referred preview, baked with ACES 2.0 or untouched for sRGB. Switching the A side to another view does not re-render B. A B of a different size is stretched to A. Side-by-side is 2D-fallback only.
 - **Blink rate is fixed** at two flips a second; there is no control for it yet.
 - **Wide-gamut display backend scope.** WebGL now converts tagged ACEScg, ACES2065-1, linear Rec.2020 and linear P3-D65 into Rec.709 before the built-in sRGB, Rec.709 and Filmic views. OCIO handles its own source conversion; linear EXR exports retain source primaries. This correction applies only to the WebGL backend; other backends remain unverified for these source gamuts.

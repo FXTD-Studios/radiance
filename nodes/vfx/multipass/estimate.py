@@ -351,9 +351,9 @@ def fit_lighting(
     (a, b, relative RMS error over the usable pixels).
     """
     m = usable.unsqueeze(-1).expand_as(beauty_lin)
-    y = beauty_lin[m].double()
-    x1 = diffuse_unit[m].double()
-    x2 = residual[m].double()
+    # float64, which Metal does not have: there the fit runs on the CPU.
+    y, x1, x2 = ((t[m].cpu() if t.device.type == "mps" else t[m]).double()
+                 for t in (beauty_lin, diffuse_unit, residual))
     if y.numel() < 16 or float(y.abs().sum()) == 0.0:
         return 1.0, 1.0, float("nan")
 

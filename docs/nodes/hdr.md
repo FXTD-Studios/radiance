@@ -650,7 +650,7 @@ RUDRA AI fill v3: draws the shape inside fully clipped highlights of an HDR mast
 | :--- | :--- | :--- | :--- | :--- |
 | `image` | IMAGE |  |  | The HDR master from SDR → HDR Universal or Recover running RUDRA ACES 2 (scene-linear, 1.0 = diffuse white). A batch is read as ordered frames of one shot. |
 | `image_encoding` | choice | `Linear (Rec.709)` | `Linear (Rec.709)`, `Linear ACES2065-1 (AP0)`, `ACEScg` | How the master is encoded: the Universal/Recover Linear output, their AP0 output, or ACEScg. The result leaves in the same encoding. |
-| `prompt_highlight` | string |  | multi-line text | What to draw inside clipped highlights (e.g. 'soft clouds in a bright blue sky'). Empty uses RUDRA's base prompt. A new prompt loads the 11 GB umT5 text encoder on the CPU once; its embedding is cached. |
+| `prompt_highlight` | string |  | multi-line text | What to draw inside clipped highlights (e.g. 'soft clouds in a bright blue sky'). Empty uses RUDRA's base prompt. A new prompt loads the 11 GB umT5 text encoder once and reads the prompt in seconds; its embedding is cached. |
 | `brightness_offset` | float | 0 | -3 to 3, step 0.05 | Stops added to every clipped area's estimated brightness (RUDRA's Highlight brightness). Still capped at max_gain_stops over the master. |
 | `reconstructed_mask` (optional) | MASK |  |  | The reconstructed_mask from Universal/Recover; the reconstructed_mask output becomes max(it, generated). |
 | `fill_shadows` (optional) | boolean | off |  | Also fill fully crushed shadows (code 0). Off by default, as in RUDRA 1.0: the registered gates covered highlights. |
@@ -672,7 +672,7 @@ RUDRA AI fill v3: draws the shape inside fully clipped highlights of an HDR mast
 | `keep_loaded` (optional) | boolean | on |  | Keep Wan VACE on the GPU between runs. Off frees it after this node. |
 | `prompt_strength` (optional) | float | 1 | 0 to 2, step 0.05 | How strongly prompt_highlight / prompt_shadow steer their region. 1 = as RUDRA's gates (the region's prediction replaces the base one); 0 = the prompt is ignored; above 1 pushes further from the base prompt (experimental). |
 | `focus` (optional) | choice | `frame` | `frame`, `region`, `areas` | What the model sees. frame: the whole frame at max_area (v3). region: one box round everything the shot fills, so a sky that is part of the frame gets more detail. areas: one box per group of clipped areas, each drawn at up to max_area (two lamps at opposite edges of a 4K frame each at full detail; one model run per box). Nothing is generated outside the boxes. |
-| `fallback` (optional) | choice | `none` | `none`, `spikes` | spikes: a frame whose fill flickers (more than 0.25 stops beyond the master's own change, both into it and out of it) is returned as the master's own frame. none: every fill is kept (v3). A fill that is not finite always falls back. |
+| `fallback` (optional) | choice | `none` | `none`, `spikes`, `regions` | spikes: a frame whose fill flickers (more than 0.25 stops beyond the master's own change, both into it and out of it) is returned as the master's own frame. regions (RUDRA 1.3.1): the same one lamp, arc or window at a time, so the rest of the frame keeps its fill. none: every fill is kept (v3). A fill that is not finite always falls back. |
 
 **Outputs**
 
@@ -700,7 +700,7 @@ RUDRA AI fill v5, region re-render (experimental): draws a whole bright region o
 | `reconstructed_mask` (optional) | MASK |  |  | The master's reconstructed_mask; the output becomes max(it, generated). |
 | `condition` (optional) | choice | `bt1886` | `bt1886`, `aces` | How the model reads the source. bt1886: code ^ 2.4, RUDRA's analytic route (what v4 was gated on). aces: the ACES 2.0 inverse, for a master from the RUDRA ACES 2 route. |
 | `finish` (optional) | choice | `RUDRA app (1.3)` | `RUDRA app (1.3)`, `off (the model as registered)`, `RUDRA app (12 Nov 2026)` | RUDRA app: source colour (0.3 of the model's), level 3.3 x SDR white, smoothing 0.8, dark detail at most 0.3 stops, near-white sources only. off: the model's own colour and level, as registered on 9 Nov (it failed the level and flicker gates). |
-| `steps` (optional) | int | 30 | 4 to 80, step 1 | Denoising steps per window. RUDRA uses 30. |
+| `steps` (optional) | int | 20 | 4 to 80, step 1 | Denoising steps per window. RUDRA uses 20 since 1.5 (30 before): about a quarter faster. Fewer than 15 can show horizontal stripes; the report measures them. |
 | `seed` (optional) | int | 0 | 0 to 4294967295 | Noise seed. The same seed and settings give the same fill. |
 | `lora` (optional) | string |  |  | A region LoRA file or its folder, instead of region_model's own. Empty: v5 from RADIANCE_RUDRA_GENFILL_V5 or models/radiance/rudra_genfill_v5/, v4.3 from models/radiance/rudra_genfill_v4/ (downloaded if missing); v4 research from RADIANCE_RUDRA_GENFILL_V4 or models/radiance/rudra_genfill_v4/ (never downloaded). |
 | `base_model` (optional) | string |  |  | Wan2.1-VACE-1.3B-diffusers folder. Empty searches RADIANCE_WAN_VACE, models/radiance/ and models/diffusers/. |
@@ -723,14 +723,14 @@ RUDRA AI fill v5, region re-render (experimental): draws a whole bright region o
 
 `RadianceSDRToHDRAnalytic`
 
-RUDRA's model-free SDR→HDR (the RUDRA app's default route): the exact inverse of the curve that made the SDR (BT.1886, BT.1886 shadows, ACES, Hable, AgX, camera log, plain clip), clipped highlights rebuilt from what survived (partial channels, smooth sky fill, lamp and sun peaks), Highlight detail, mid-tones anchored to the SDR, master exposure. No model, no download. Diffuse white = 1.0 (203 nits).
+RUDRA's model-free SDR→HDR (the RUDRA app's default route): the exact inverse of the curve that made the SDR (BT.1886 shoulder, BT.1886, ACES, ACES 2, Hable, Reinhard, AgX, camera log, sRGB), clipped highlights rebuilt from what survived (partial channels, smooth sky fill, lamp and sun peaks), Highlight detail, mid-tones anchored to the SDR, master exposure. No model, no download. Diffuse white = 1.0 (203 nits).
 
 **Inputs**
 
 | Input | Type | Default | Range or choices | What it does |
 | :--- | :--- | :--- | :--- | :--- |
 | `image` | IMAGE |  |  | SDR still, batch or video frames, sRGB-encoded 0..1 (a ComfyUI IMAGE as decoded). |
-| `source_curve` | choice | `BT.1886 (graded / broadcast video)` | `BT.1886 (graded / broadcast video)`, `BT.1886 shadows (real HDR blacks)`, `ACES (CG / games, ACES tone map)`, `Filmic (Hable)`, `AgX`, `Camera log through a LUT`, `Rec.709, plain clip` | How the SDR was made; the master is the inverse of this curve. BT.1886: graded and broadcast video, generated video, RUDRA's default. BT.1886 shadows: try it when the blacks look crushed (judge on an HDR display). ACES / Hable / AgX: CG and games with that tone mapper. Camera log: a log clip viewed through a LUT. Plain clip: video simply clipped at white. |
+| `source_curve` | choice | `BT.1886 shoulder (video with a highlight roll-off)` | `BT.1886 shoulder (video with a highlight roll-off)`, `BT.1886 (graded / broadcast video)`, `BT.1886 shadows (real HDR blacks)`, `ACES (CG / games, ACES tone map)`, `ACES 2 (SDR 100 nits, experimental)`, `Filmic (Hable)`, `Reinhard`, `AgX`, `Camera log through a LUT`, `Rec.709, plain clip` | How the SDR was made; the master is the inverse of this curve. BT.1886 shoulder: graded and generated video, RUDRA's default; highlights above SDR code 165 are rolled back out (+2 stops at white). BT.1886: hard-clipped video (phone, broadcast). BT.1886 shadows: when the blacks look crushed (judge on an HDR display). ACES / Hable / Reinhard / AgX: CG and games with that tone mapper. ACES 2: SDR from the ACES 2.0 SDR view (experimental: saturated highlights come out too bright). Camera log: a log clip viewed through a LUT. Rec.709, plain clip: reads the codes as sRGB, as Nuke does. |
 | `strength` | float | 1 | 0 to 2, step 0.05 | How much of the clipped-highlight fill: 0 leaves the plain inverse (a flat ceiling where the SDR clipped), 1 is RUDRA's default. Lower it where a highlight was only just above the clip or for sparks such as fireworks. |
 | `clip_fill` | boolean | on |  | Fill clipped highlights: partial channels from the ones that survived, a smooth fill and dome for a blown sky, a peak and falloff for lamps and the sun. Off: the plain inverse. |
 | `highlight_detail` | float | 1 | 1 to 4, step 0.05 | Amplifies the structure that survives just under white (SDR luma 0.86-0.94 up): a sky, a window, an open door. 1 is off; 1.5-2 is the range to judge. Needs clip_fill. |
@@ -748,6 +748,8 @@ RUDRA's model-free SDR→HDR (the RUDRA app's default route): the exact inverse 
 | `mask` (optional) | MASK |  |  | Where the reconstruction may act (white). Outside it (black) the master is the plain inverse of the source curve, bit for bit. One mask for every frame, or one per frame. |
 | `source_primaries` (optional) | choice | `Rec.709 / sRGB` | `Rec.709 / sRGB`, `Display P3`, `Rec.2020`, `Adobe RGB (1998)` | The SDR's primaries. RUDRA makes the master in them and converts at the end, so a Display P3 photo keeps its colours. A connected `source` decides instead. |
 | `source` (optional) | RUDRA_SOURCE |  |  | From ◎ Load Still (RUDRA): the still's own colour tag. |
+| `clean_skies` (optional) | boolean | on |  | Smooths an 8-bit source's steps before the source curve, only where the picture moves by less than 1.5 codes, so skies band less and edges and texture stay. No effect on a 10-bit, 16-bit or resized source. |
+| `compressed_source` (optional) | boolean | off |  | Turn on for a JPEG, WebP, H.264 or HEVC 8-bit source: compression noise near white is smoothed inside the highlight fill (no speckle, no purple specks, fire keeps its hue). A batch also gets clean_skies' light frame-to-frame denoise, restarted at cuts. |
 
 **Outputs**
 

@@ -14,8 +14,7 @@
 #
 #   RadianceAudioTranscribe
 #     • Transcribes speech in an audio file to text
-#     • Backends: openai-whisper (local), OpenAI Whisper API,
-#       subprocess whisper CLI fallback
+#     • Backends: openai-whisper (local), OpenAI Whisper API (only when picked)
 #     • Returns full transcript + per-segment word timings as JSON
 # ============================================================
 
@@ -28,7 +27,6 @@ import math
 import os
 import subprocess
 import sys
-import tempfile
 import traceback
 import urllib.request
 import urllib.error
@@ -36,7 +34,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from radiance.secret_utils import resolve_secret
+from radiance.secret_utils import normalize_env_name, resolve_secret
 from radiance.path_utils import strip_path_quotes
 
 logger = logging.getLogger("radiance.audio_cut")
@@ -544,38 +542,6 @@ def _transcribe_openai_api(filepath: str, model: str, api_key: str,
         return f"[OpenAI API error: {exc}]", []
 
 
-def _transcribe_whisper_cli(filepath: str, model_size: str,
-                             language: str) -> Tuple[str, List[dict]]:
-    """
-    Fallback: call the `whisper` CLI subprocess and parse its output.
-    Returns (text, segments) — segments are approximate (no timing from CLI).
-    """
-    _require_whisper_consent(model_size)
-    cmd = ["whisper", filepath, "--model", model_size, "--output_format", "json"]
-    if language and language.lower() not in ("auto", ""):
-        cmd += ["--language", language]
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        cmd += ["--output_dir", tmpdir]
-        try:
-            subprocess.run(cmd, capture_output=True, text=True, timeout=300, check=True)
-        except subprocess.CalledProcessError as e:
-            return f"[whisper CLI error: {e.stderr[:200]}]", []
-        except FileNotFoundError:
-            return "[whisper CLI not found in PATH]", []
-
-        base = os.path.splitext(os.path.basename(filepath))[0]
-        out_json = os.path.join(tmpdir, base + ".json")
-        if os.path.isfile(out_json):
-            with open(out_json) as f:
-                data = json.load(f)
-            text = data.get("text", "")
-            segs = [{"start": s.get("start", 0), "end": s.get("end", 0),
-                      "text": s.get("text", "")} for s in data.get("segments", [])]
-            return text, segs
-    return "[no output]", []
-
-
 # ===========================================================================
 # Node: RadianceAudioTranscribe
 # ===========================================================================
@@ -628,10 +594,10 @@ class RadianceAudioTranscribe:
     """
     Transcribe speech in an audio file to text.
 
-    Backends (tried in order when "Auto"):
-      1. openai-whisper (local model, most accurate offline)
-      2. OpenAI Whisper API (requires api_key)
-      3. whisper CLI subprocess (if `whisper` is on PATH)
+    Backends:
+      Auto, local_whisper — openai-whisper on this machine; the audio never leaves it
+      openai_api          — uploads the audio to OpenAI; only when picked, with the
+                            key in an environment variable
 
     Outputs:
       transcript       — full plain text
@@ -640,6 +606,7 @@ class RadianceAudioTranscribe:
       transcribe_report — human-readable summary
     """
 
+    # "whisper_cli" is kept so a saved graph opens; it runs the same local package (4.1 starts no program for it).
     BACKENDS    = ["Auto", "local_whisper", "openai_api", "whisper_cli"]
     MODEL_SIZES = ["tiny", "base", "small", "medium", "large", "large-v2", "large-v3"]
     LANGUAGES   = ["auto", "en", "ar", "zh", "fr", "de", "es", "ja", "ko",
@@ -654,11 +621,11 @@ class RadianceAudioTranscribe:
                     "tooltip": "Absolute path to audio/video file",
                 }),
                 "backend": (cls.BACKENDS, {"default": "Auto",
-                    "tooltip": "Auto: local openai-whisper if installed, else the OpenAI API if a key "
-                               "resolves, else the whisper CLI on PATH. Failures are written to "
-                               "transcribe_report, not raised."}),
+                    "tooltip": "Auto and local_whisper run openai-whisper on this machine. openai_api uploads the "
+                               "audio to OpenAI and needs a key. whisper_cli is the same as local_whisper. "
+                               "Failures are written to transcribe_report, not raised."}),
                 "model_size": (cls.MODEL_SIZES, {"default": "base",
-                    "tooltip": "Whisper model for local_whisper and whisper_cli (larger is slower and "
+                    "tooltip": "Whisper model for local_whisper (larger is slower and "
                                "more accurate). openai_api always uses whisper-1."}),
                 "language": (cls.LANGUAGES, {"default": "auto",
                     "tooltip": "Spoken language code passed to Whisper. auto lets Whisper detect it."}),
@@ -666,11 +633,12 @@ class RadianceAudioTranscribe:
             "optional": {
                 "openai_api_key_env": ("STRING", {
                     "default": "OPENAI_API_KEY",
-                    "tooltip": "Environment variable name containing the OpenAI API key.",
+                    "tooltip": "The environment variable that holds the OpenAI API key; its name must contain OPENAI.",
                 }),
                 "openai_api_key": ("STRING", {
                     "default": "",
-                    "tooltip": "Legacy fallback only. Prefer openai_api_key_env so workflows do not store secrets.",
+                    "tooltip": "Not used any more, leave it empty: a key typed here is saved in the workflow and in "
+                               "every image. Set the OPENAI_API_KEY environment variable instead.",
                 }),
                 "include_timings": ("BOOLEAN", {
                     "default": True,
@@ -719,33 +687,31 @@ class RadianceAudioTranscribe:
         segments: List[dict] = []
         used_backend = backend
         error_msg = ""
-        resolved_openai_api_key = resolve_secret(
-            explicit_value=openai_api_key,
-            env_var=openai_api_key_env,
-            default_env_var="OPENAI_API_KEY",
-        )
+        if openai_api_key:
+            report.append("NOTE: openai_api_key is not used any more: ComfyUI saves it in the workflow and in every "
+                          "image made with it. Clear it, revoke that key if you shared either, and put the key in "
+                          "the OPENAI_API_KEY environment variable.")
 
         try:
-            if backend == "Auto":
-                if HAS_WHISPER:
-                    used_backend = "local_whisper"
-                elif resolved_openai_api_key:
-                    used_backend = "openai_api"
-                else:
-                    used_backend = "whisper_cli"
-
+            if backend in ("Auto", "whisper_cli"):       # never an upload nobody picked
+                used_backend = "local_whisper"
             if used_backend == "local_whisper":
-                text, segments = _transcribe_local_whisper(
-                    audio_filepath, model_size, language)
+                if not HAS_WHISPER:
+                    error_msg = ("openai-whisper is not installed (pip install openai-whisper). Or pick openai_api, "
+                                 "which uploads the audio to OpenAI.")
+                else:
+                    text, segments = _transcribe_local_whisper(
+                        audio_filepath, model_size, language)
             elif used_backend == "openai_api":
-                if not resolved_openai_api_key:
-                    error_msg = "Set openai_api_key_env or provide legacy openai_api_key for openai_api backend"
+                env_name = normalize_env_name(openai_api_key_env) or "OPENAI_API_KEY"
+                key = resolve_secret(env_var=env_name) if "OPENAI" in env_name.upper() else ""
+                if "OPENAI" not in env_name.upper():     # a shared graph must not name another service's secret
+                    error_msg = f"openai_api_key_env must name an OpenAI key (its name contains OPENAI), not {env_name}"
+                elif not key:
+                    error_msg = f"Set the {env_name} environment variable before starting ComfyUI"
                 else:
                     text, segments = _transcribe_openai_api(
-                        audio_filepath, "whisper-1", resolved_openai_api_key, language)
-            elif used_backend == "whisper_cli":
-                text, segments = _transcribe_whisper_cli(
-                    audio_filepath, model_size, language)
+                        audio_filepath, "whisper-1", key, language)
 
         except Exception as exc:
             error_msg = f"{used_backend} error: {exc}"

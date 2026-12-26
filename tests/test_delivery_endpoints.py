@@ -937,43 +937,16 @@ def test_the_amf_sidecar_is_absent_by_default(h):
     assert not os.path.isfile(os.path.splitext(body["path"])[0] + ".amf")
 
 
-def test_reveal_folder_opens_the_output_directory(h, monkeypatch):
-    monkeypatch.setenv("RADIANCE_ALLOW_REVEAL", "1")
+def test_a_delivery_never_starts_a_program(h, monkeypatch):
+    """Launch Folder is gone (4.1): a graph or page saved with reveal_folder on still exports, and opens nothing."""
     import subprocess
     seen = []
     monkeypatch.setattr(subprocess, "Popen", lambda cmd, *a, **k: seen.append(cmd))
-    if hasattr(os, "startfile"):
-        monkeypatch.setattr(os, "startfile", lambda path: seen.append([path]))
+    monkeypatch.setattr(os, "startfile", lambda path: seen.append([path]), raising=False)
+    monkeypatch.setenv("RADIANCE_ALLOW_REVEAL", "1")
     h.put(flat(0.5))
     assert h.run({"reveal_folder": True}).status == 200
-    assert seen, "reveal_folder did not launch anything"
-    assert os.path.abspath(str(h.root)) in seen[0]
-
-
-def test_reveal_folder_is_off_by_default(h, monkeypatch):
-    import subprocess
-    seen = []
-    monkeypatch.setattr(subprocess, "Popen", lambda cmd, *a, **k: seen.append(cmd))
-    if hasattr(os, "startfile"):
-        monkeypatch.setattr(os, "startfile", lambda path: seen.append([path]))
-    h.put(flat(0.5))
-    h.run()
     assert seen == []
-
-
-def test_reveal_folder_needs_the_machine_opt_in(h, monkeypatch):
-    """A request alone never launches the file manager (Comfy Registry scan)."""
-    import subprocess
-    seen = []
-    monkeypatch.delenv("RADIANCE_ALLOW_REVEAL", raising=False)
-    monkeypatch.setattr(subprocess, "Popen", lambda cmd, *a, **k: seen.append(cmd))
-    if hasattr(os, "startfile"):
-        monkeypatch.setattr(os, "startfile", lambda path: seen.append([path]))
-    h.put(flat(0.5))
-    resp = h.run({"reveal_folder": True})
-    assert resp.status == 200
-    assert seen == []
-    assert not any("Reveal" in w or "Launch" in w for w in h.body(resp).get("warnings", []))
 
 
 def test_a_thumbnail_failure_does_not_cost_the_other_sidecars(h, monkeypatch):
@@ -1011,34 +984,6 @@ def test_a_failing_session_log_does_not_fail_the_delivery(h, monkeypatch):
     h.put(flat(0.5))
     assert h.run().status == 200
     assert not (h.root / "radiance_sessions.json").exists()
-
-
-def test_reveal_folder_uses_open_on_macos(h, monkeypatch):
-    monkeypatch.setenv("RADIANCE_ALLOW_REVEAL", "1")
-    import platform
-    import subprocess
-    seen = []
-    monkeypatch.setattr(platform, "system", lambda: "Darwin")
-    monkeypatch.setattr(subprocess, "Popen", lambda cmd, *a, **k: seen.append(cmd))
-    if hasattr(os, "startfile"):
-        monkeypatch.setattr(os, "startfile", lambda path: seen.append([path]))
-    h.put(flat(0.5))
-    assert h.run({"reveal_folder": True}).status == 200
-    assert seen and seen[0][0] == "open", seen
-
-
-def test_a_failing_file_manager_does_not_fail_the_delivery(h, monkeypatch):
-    monkeypatch.setenv("RADIANCE_ALLOW_REVEAL", "1")
-    import subprocess
-
-    def _boom(*a, **k):
-        raise OSError("no xdg-open here")
-
-    monkeypatch.setattr(subprocess, "Popen", _boom)
-    if hasattr(os, "startfile"):
-        monkeypatch.setattr(os, "startfile", _boom)
-    h.put(flat(0.5))
-    assert h.run({"reveal_folder": True}).status == 200
 
 
 # ═══════════════════════════════════════════════════════════════════════════

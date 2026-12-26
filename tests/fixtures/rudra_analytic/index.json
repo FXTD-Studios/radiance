@@ -393,5 +393,118 @@
    }
   },
   "note": "RUDRA native core 74f03b6: reconstruction_mattes, classify_pixels (with the generated plane when 'generated'), exposure_bracket of the ungraded composite at 0 EV (grey) and of the final scene-linear at -2/0/+2 EV. Planes float16, classes and codes uint8. Built by a harness over the same objects as phase 1 and 2."
+ },
+ "rudra_1_5": {
+  "source": "FXTD-Studios/RUDRA native core, commit c70b2b9 (15 Dec 2026, Apache 2.0): clean_skies_sdr, clip_fill_fields, composite, anchor_to_sdr, carry_source_chroma, settle_highlight_grain; own codes.",
+  "cases": {
+   "sunset_shoulder": {
+    "sdr": "sunset",
+    "options": {
+     "source_curve": "bt1886_shoulder",
+     "strength": 1,
+     "highlight_detail": 1,
+     "clean_skies": false,
+     "compressed_source": false
+    },
+    "partial_pct": 12.397569,
+    "full_pct": 0.237847
+   },
+   "sunset_shoulder_clean_detail": {
+    "sdr": "sunset",
+    "options": {
+     "source_curve": "bt1886_shoulder",
+     "strength": 1,
+     "highlight_detail": 1.8,
+     "clean_skies": true,
+     "compressed_source": false
+    },
+    "partial_pct": 12.397569,
+    "full_pct": 0.237847
+   },
+   "noisy_compressed": {
+    "sdr": "noisy",
+    "options": {
+     "source_curve": "bt1886_shoulder",
+     "strength": 1,
+     "highlight_detail": 1,
+     "clean_skies": true,
+     "compressed_source": true
+    },
+    "partial_pct": 16.451389,
+    "full_pct": 0.09375
+   },
+   "noisy_compressed_bt1886": {
+    "sdr": "noisy",
+    "options": {
+     "source_curve": "bt1886",
+     "strength": 1,
+     "highlight_detail": 1,
+     "clean_skies": true,
+     "compressed_source": true
+    },
+    "partial_pct": 16.451389,
+    "full_pct": 0.09375
+   },
+   "synth_bt1886": {
+    "sdr": "synth",
+    "options": {
+     "source_curve": "bt1886",
+     "strength": 1,
+     "highlight_detail": 1,
+     "clean_skies": false,
+     "compressed_source": false
+    },
+    "partial_pct": 21.442708,
+    "full_pct": 15.270833
+   },
+   "synth_aces2_sdr": {
+    "sdr": "synth",
+    "options": {
+     "source_curve": "aces2_sdr",
+     "strength": 1,
+     "highlight_detail": 1,
+     "clean_skies": false,
+     "compressed_source": false
+    },
+    "partial_pct": 21.442708,
+    "full_pct": 15.270833
+   },
+   "dark_reinhard": {
+    "sdr": "dark",
+    "options": {
+     "source_curve": "reinhard",
+     "strength": 1,
+     "highlight_detail": 1,
+     "clean_skies": true,
+     "compressed_source": false
+    },
+    "partial_pct": 0.0,
+    "full_pct": 0.0
+   },
+   "sunset_strength": {
+    "sdr": "sunset",
+    "options": {
+     "source_curve": "bt1886_shoulder",
+     "strength": 0.5,
+     "highlight_detail": 1,
+     "clean_skies": true,
+     "compressed_source": false
+    },
+    "partial_pct": 12.397569,
+    "full_pct": 0.237847
+   },
+   "dark_bt1886": {
+    "sdr": "dark",
+    "options": {
+     "source_curve": "bt1886",
+     "strength": 1,
+     "highlight_detail": 1,
+     "clean_skies": false,
+     "compressed_source": false
+    },
+    "partial_pct": 0.0,
+    "full_pct": 0.0
+   }
+  }
  }
 }

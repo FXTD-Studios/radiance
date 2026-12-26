@@ -445,7 +445,7 @@
         "Node name for S&R": "RadianceSDRToHDRAnalytic"
       },
       "widgets_values": [
-        "BT.1886 (graded / broadcast video)",
+        "BT.1886 shoulder (video with a highlight roll-off)",
         1.0,
         true,
         1.0,
@@ -458,7 +458,9 @@
         true,
         1000.0,
         203.0,
-        "Rec.709 / sRGB"
+        "Rec.709 / sRGB",
+        true,
+        false
       ]
     },
     {
@@ -664,7 +666,7 @@
         "",
         "bt1886",
         "RUDRA app (1.3)",
-        30,
+        20,
         0,
         "fixed",
         "",

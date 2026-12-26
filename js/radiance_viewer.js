@@ -222,10 +222,6 @@ class RadianceViewer {
         return _escapeHtml(str);
     }
 
-    static isDevToolsEnabled() {
-        return window.localStorage?.getItem('radiance.devTools') === '1';
-    }
-
     constructor(node, container) {
         this.node = node;
         this.container = container;
@@ -5492,9 +5488,6 @@ class RadianceViewer {
         wExportAMF.title = 'ACES Metadata File v2.0 beside an ACEScg, ACES2065-1 or ACEScct master: its input transform, the grade as a CDL look and the ACES 2.0 view. Other colour spaces get no AMF.';
         const { wrap: wBakeGrade, cb: dvBakeGrade } = createCheck('◎ Bake Grade → EXR', 'dvBakeGrade', false);
         dvBakeGrade.dataset.dv = 'bake';
-        const { wrap: wRevealTarget, cb: dvRevealTarget } = createCheck('◎ Launch Folder', 'dvRevealTarget', true);
-        dvRevealTarget.dataset.dv = 'reveal';
-        wRevealTarget.title = 'Opens the output folder after export. Off unless ComfyUI was started with RADIANCE_ALLOW_REVEAL=1.';
         // Sent as settings.soft_clip (the server's broadcast_safe): it clamps
         // RGB code values to 16-235 on 8/16-bit images and is skipped for PQ,
         // HLG, float and video. It was labelled Soft Clip Highlights and on by
@@ -5507,7 +5500,6 @@ class RadianceViewer {
         dvApexSection.appendChild(wExportCDL);
         dvApexSection.appendChild(wExportAMF);
         dvApexSection.appendChild(wBakeGrade);
-        dvApexSection.appendChild(wRevealTarget);
         dvApexSection.appendChild(wSoftClip);
         dvApexSection.appendChild(wSlate);
         dvApexSection.appendChild(wBurnTC);
@@ -5731,7 +5723,6 @@ class RadianceViewer {
                 export_cdl: dvExportCDL.checked,
                 export_amf: dvExportAMF.checked,
                 bake_grade: dvBakeGrade.checked,
-                reveal_folder: dvRevealTarget.checked,
                 include_slate: dvSlate.checked,
                 burn_in_tc: dvBurnTC.checked,
                 burn_in_ver: dvBurnVer.checked,
@@ -6155,19 +6146,14 @@ class RadianceViewer {
 
         const scModeSelect = document.createElement('select');
         scModeSelect.style.cssText = `background: #111; color: #aaa; border: 1px solid #222; font-size: 10px; padding: 2px; border-radius: 3px; outline: none;`;
-        const scriptModes = RadianceViewer.isDevToolsEnabled()
-            ? ['Batch Prompts', 'JavaScript']
-            : ['Batch Prompts'];
-        scriptModes.forEach(m => {
+        ['Batch Prompts'].forEach(m => {
             const opt = document.createElement('option');
             opt.value = m; opt.textContent = m;
             scModeSelect.appendChild(opt);
         });
 
         const scTextarea = document.createElement('textarea');
-        scTextarea.placeholder = RadianceViewer.isDevToolsEnabled()
-            ? "// Enter prompts (one per line) or local JS automation..."
-            : "// Enter prompts, one per line. JavaScript automation is disabled outside developer mode.";
+        scTextarea.placeholder = "// Enter prompts, one per line.";
         scTextarea.style.cssText = `
             flex: 1; background: transparent; border: none; outline: none;
             color: #d8dee8; font-family: ${t.mono}; font-size: 11px;
@@ -6299,25 +6285,7 @@ class RadianceViewer {
             tabTerm.onclick();
             this._termLog('event', `[Script] Starting ${mode} automation...`);
 
-            if (mode === 'JavaScript') {
-                if (!RadianceViewer.isDevToolsEnabled()) {
-                    this._termLog('error', '[Script] JavaScript automation is disabled. Set localStorage["radiance.devTools"]="1" only in a trusted local development session.');
-                    return;
-                }
-                try {
-                    // Provide app and api in scope
-                    const ctxFunc = new Function('app', 'api', 'logger', `
-                        try {
-                            ${code}
-                        } catch(e) {
-                            logger('error', '[JS Eval Error] ' + e.message);
-                        }
-                    `);
-                    ctxFunc(app, api, (type, msg) => this._termLog(type, msg));
-                } catch (e) {
-                    this._termLog('error', `[Eval Error] ${e.message}`);
-                }
-            } else if (mode === 'Batch Prompts') {
+            if (mode === 'Batch Prompts') {
                 // Split by period or newline to allow paragraph-style or list-style entries, filter out empties
                 const lines = code.split(/[\n\.]/).map(l => l.trim()).filter(l => l && l.length > 2);
 
@@ -6546,7 +6514,7 @@ class RadianceViewer {
                     'help', 'status', 'export', 'frame', 'compare', 'ab', 'metadata',
                     'alias', 'grade', 'lut', 'exposure', 'sat', 'gamma', 'zoom',
                     'channel', 'scope', 'printer', 'softclip', 'wb', 'info',
-                    'run', 'queue', 'clear', 'eval', 'bypass', 'tracker', 'shotgrid', 'ftrack'
+                    'run', 'queue', 'clear', 'bypass'
                 ];
 
                 let aliases = [];
@@ -6722,7 +6690,6 @@ class RadianceViewer {
                     ['compare <save|toggle>', 'A/B split between grades (or: ab)'],
                     ['metadata', 'Show parsed EXR/image metadata'],
                     ['bypass <id|title>', 'Toggle node bypass state'],
-                    ['tracker <sync|status>', 'Push to ShotGrid/ftrack (stub)'],
                     ['alias <nm> "<cmd>"', 'Create shortcut (e.g. alias sq "frame next")'],
                     ['grade', 'Show current grade values'],
                     ['grade reset', 'Reset all grading to defaults'],
@@ -6745,7 +6712,6 @@ class RadianceViewer {
                     ['run', 'Queue ComfyUI workflow'],
                     ['queue', 'Show ComfyUI queue status'],
                     ['clear', 'Clear terminal'],
-                    ['eval <js>', 'Evaluate JS (advanced)'],
                     ['record <start|stop name>', 'Record a series of commands to an alias'],
                     ['ls <nodes|selected>', 'List graph nodes (e.g. ls nodes)'],
                     ['find <type|title>', 'Find and highlight a node'],
@@ -7129,34 +7095,6 @@ else:
                 break;
             }
 
-            case 'shotgrid':
-            case 'ftrack':
-            case 'tracker': {
-                if (args[0] === 'sync') {
-                    if (!this.image) { this._termLog('warn', '[Tracker] No image to sync.'); break; }
-                    this._termLog('info', `[Tracker] Assembling payload...`);
-                    const meta = this.hdrData?.metadata || {};
-                    const shot = meta['shot'] || meta['Shot'] || 'sc01_sh010';
-                    const task = meta['task'] || 'comp_v01';
-
-                    this._termLog('info', `[Tracker] Target Shot : ${shot}`);
-                    this._termLog('info', `[Tracker] Task Name   : ${task}`);
-                    this._termLog('event', `[Tracker] Uploading artifact preview... [STUB]`);
-
-                    // Stub timeout for fake network delay
-                    setTimeout(() => {
-                        this._termLog('success', `[Tracker] ✅ Sync complete. Version published to pipeline.`);
-                    }, 600);
-                } else if (args[0] === 'status') {
-                    this._termLog('result', '[Tracker] Status: connected (Stub Mode)');
-                    this._termLog('result', '[Tracker] User  : fxtd_radiance');
-                    this._termLog('result', '[Tracker] URL   : https://studio.shotgrid.local');
-                } else {
-                    this._termLog('warn', `usage: tracker <sync|status>`);
-                }
-                break;
-            }
-
             case 'run': {
                 this._termLog('event', '[Workflow] Queuing prompt…');
                 this.runWorkflow();
@@ -7175,27 +7113,6 @@ else:
             case 'clear': {
                 this._termOutput.innerHTML = '';
                 this._termLog('system', 'Terminal cleared.');
-                break;
-            }
-
-            case 'eval': {
-                if (!RadianceViewer.isDevToolsEnabled()) {
-                    this._termLog('error', '  eval is disabled. Enable localStorage["radiance.devTools"]="1" only for trusted local debugging.');
-                    break;
-                }
-                const code = args.join(' ');
-                try {
-                    // eslint-disable-next-line no-new-func
-                    const result = new Function('viewer', 'app', 'api', `return (${code})`)(this, app, api);
-                    if (result !== undefined) {
-                        const str = typeof result === 'object' ? JSON.stringify(result, null, 2) : String(result);
-                        this._termLog('result', `  ← ${str}`);
-                    } else {
-                        this._termLog('result', '  ← (undefined)');
-                    }
-                } catch (e) {
-                    this._termLog('error', `  ✗ ${e.message}`);
-                }
                 break;
             }
 

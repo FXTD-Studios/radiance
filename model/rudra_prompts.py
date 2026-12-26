@@ -2,6 +2,8 @@
 
 Ported from FXTD-Studios/RUDRA ``rudra/genfill/prompts.py``, commit 74f03b6
 (Apache 2.0), as it is except for reading files (Radiance hands frames in).
+The wording is RUDRA 1.3.2's (26 Nov 2026): more of what the area looks like, and
+every prompt ends with the words the AI fill LoRA was trained under.
 
 The fill takes an optional highlight and shadow prompt. Writing one from scratch
 is guesswork, and a prompt that is not in the prompt cache loads umT5 (about
@@ -35,18 +37,34 @@ class Preset:
     region: str          # 'highlight' or 'shadow': which prompt box it fills
 
 
+# The words the LoRA was trained under (model.BASE_PROMPT), closing every suggestion (1.3.2, module docstring).
+HIGHLIGHT_TAIL = "scene-referred high dynamic range footage, physically plausible highlights"
+SHADOW_TAIL = "scene-referred high dynamic range footage, natural light, physically plausible highlights and shadow detail"
+
+
+def _hdr(subject: str, region: str = "highlight") -> str:
+    """A suggestion's text: what the area shows, then the training tail of its region."""
+    return f"{subject}, {HIGHLIGHT_TAIL if region == 'highlight' else SHADOW_TAIL}"
+
+
 PRESETS: tuple[Preset, ...] = (
-    Preset("sky_blue", "Clear blue sky", "clear blue sky, smooth gradient toward the horizon, soft high clouds", "highlight"),
-    Preset("sky_overcast", "Overcast sky", "bright overcast sky, soft even white light, subtle cloud texture", "highlight"),
-    Preset("sky_sunset", "Sunset sky", "glowing sunset sky, warm orange to pink gradient, soft clouds", "highlight"),
-    Preset("sun_disc", "Sun", "warm sun disc with a soft halo and a smooth glow", "highlight"),
-    Preset("light_source", "Lamp / practical", "practical lamp, bright core with a soft falloff", "highlight"),
-    Preset("window_daylight", "Window daylight", "window daylight, soft bright exterior, smooth falloff at the frame",
+    Preset("sky_blue", "Clear blue sky",
+           _hdr("clear blue sky, smooth gradient from deep blue overhead to pale blue at the horizon, a few thin high clouds"),
            "highlight"),
-    Preset("specular_glints", "Specular glints", "small specular glints on glossy surfaces, sharp bright cores",
-           "highlight"),
-    Preset("flame", "Flame", "flame core, bright yellow center with an orange glow", "highlight"),
-    Preset("shadow_detail", "Shadow detail", "dark shadow detail, soft texture, low light", "shadow"),
+    Preset("sky_overcast", "Overcast sky",
+           _hdr("bright overcast sky, soft even white light, gentle grey and white cloud texture"), "highlight"),
+    Preset("sky_sunset", "Sunset sky",
+           _hdr("glowing sunset sky, warm orange near the horizon fading to soft pink, thin backlit clouds"), "highlight"),
+    Preset("sun_disc", "Sun", _hdr("bright sun disc with a soft halo, a smooth glow fading into the sky"), "highlight"),
+    Preset("light_source", "Lamp / practical",
+           _hdr("practical lamp, intensely bright core with a smooth falloff into its glow"), "highlight"),
+    Preset("window_daylight", "Window daylight",
+           _hdr("daylight through a window, soft bright exterior with faint detail, smooth falloff at the frame"), "highlight"),
+    Preset("specular_glints", "Specular glints",
+           _hdr("small specular glints on glossy surfaces, tiny intense cores with soft edges"), "highlight"),
+    Preset("flame", "Flame", _hdr("flame, bright yellow-white core with flickering orange edges and a soft glow"), "highlight"),
+    Preset("shadow_detail", "Shadow detail", _hdr("dark shadow detail, soft low-light texture, gentle gradients", "shadow"),
+           "shadow"),
 )
 BY_ID = {p.id: p for p in PRESETS}
 

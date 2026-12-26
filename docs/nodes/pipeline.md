@@ -52,11 +52,11 @@ Transcribe speech from an audio or video file using Whisper.
 | Input | Type | Default | Range or choices | What it does |
 | :--- | :--- | :--- | :--- | :--- |
 | `audio_filepath` | string |  |  | Absolute path to audio/video file |
-| `backend` | choice | `Auto` | `Auto`, `local_whisper`, `openai_api`, `whisper_cli` | Auto: local openai-whisper if installed, else the OpenAI API if a key resolves, else the whisper CLI on PATH. Failures are written to transcribe_report, not raised. |
-| `model_size` | choice | `base` | `tiny`, `base`, `small`, `medium`, `large`, `large-v2`, `large-v3` | Whisper model for local_whisper and whisper_cli (larger is slower and more accurate). openai_api always uses whisper-1. |
+| `backend` | choice | `Auto` | `Auto`, `local_whisper`, `openai_api`, `whisper_cli` | Auto and local_whisper run openai-whisper on this machine. openai_api uploads the audio to OpenAI and needs a key. whisper_cli is the same as local_whisper. Failures are written to transcribe_report, not raised. |
+| `model_size` | choice | `base` | `tiny`, `base`, `small`, `medium`, `large`, `large-v2`, `large-v3` | Whisper model for local_whisper (larger is slower and more accurate). openai_api always uses whisper-1. |
 | `language` | choice | `auto` | `auto`, `en`, `ar`, `zh`, `fr`, `de`, `es`, `ja`, `ko`, `pt`, and 6 more | Spoken language code passed to Whisper. auto lets Whisper detect it. |
-| `openai_api_key_env` (optional) | string | `OPENAI_API_KEY` |  | Environment variable name containing the OpenAI API key. |
-| `openai_api_key` (optional) | string |  |  | Legacy fallback only. Prefer openai_api_key_env so workflows do not store secrets. |
+| `openai_api_key_env` (optional) | string | `OPENAI_API_KEY` |  | The environment variable that holds the OpenAI API key; its name must contain OPENAI. |
+| `openai_api_key` (optional) | string |  |  | Not used any more, leave it empty: a key typed here is saved in the workflow and in every image. Set the OPENAI_API_KEY environment variable instead. |
 | `include_timings` (optional) | boolean | on |  | Include per-segment timestamps in segments_json |
 | `max_segment_chars` (optional) | int | 0 |  | If > 0, split long segments at this character count |
 

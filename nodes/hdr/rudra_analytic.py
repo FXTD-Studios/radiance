@@ -6,11 +6,15 @@ RUDRA's model-free reconstruction, as the RUDRA desktop app runs it by
 default: no network, no download, nothing to install.
 
 * **Source curve** — how the SDR was made. The master starts from the exact
-  inverse of that curve, diffuse white at 203 nits. BT.1886 (graded and
-  broadcast video) is RUDRA's default and scored best on real SDR; BT.1886
-  shadows for blacks that look crushed; ACES, Hable or AgX for CG renders and
-  games; camera log for a log clip viewed through a LUT; plain clip for video
-  simply clipped at white.
+  inverse of that curve, diffuse white at 203 nits. BT.1886 shoulder, RUDRA's
+  default since 1.3.3, is BT.1886 with the highlight roll-off most video looks
+  carry rolled back out; plain BT.1886 for hard-clipped video (phones,
+  broadcast); BT.1886 shadows for blacks that look crushed; ACES, Hable,
+  Reinhard or AgX for CG renders and games; ACES 2 for SDR made with the ACES
+  2.0 SDR view; camera log for a log clip viewed through a LUT; plain clip for
+  an SDR read as sRGB.
+* **Clean skies** — an 8-bit source's steps smoothed before the curve
+  stretches them into bands; ``compressed_source`` for JPEG and H.264 / HEVC.
 * **Clipped highlights** — what goes where the SDR clipped: a channel that
   clipped while the others did not is rebuilt from them, a blown sky gets a
   smooth fill from its edge, a lamp or the sun a peak and a falloff from the
@@ -38,7 +42,6 @@ import hashlib
 import json
 import logging
 import os
-import subprocess
 
 import numpy as np
 import torch
@@ -66,16 +69,20 @@ from radiance.model.rudra_analytic import (
     AnalyticOptions,
     Region,
     RegionBand,
+    TemporalClean,
     analytic_master,
     apply_region_ev,
     class_share_pct,
     code_delta,
     exposure_bracket,
     fit_reference,
+    is_eight_bit,
     parse_calibration,
     parse_clip_peaks,
     regions_picture,
 )
+
+from radiance.model.rudra_genfill import _cut_thumb as cut_thumb, is_cut
 
 logger = logging.getLogger("radiance.nodes.hdr.rudra_analytic")
 
@@ -131,7 +138,7 @@ class RadianceSDRToHDRAnalytic:
     CATEGORY = "FXTD STUDIOS/Radiance/◎ HDR"
     DESCRIPTION = (
         "RUDRA's model-free SDR→HDR (the RUDRA app's default route): the exact inverse of the curve "
-        "that made the SDR (BT.1886, BT.1886 shadows, ACES, Hable, AgX, camera log, plain clip), "
+        "that made the SDR (BT.1886 shoulder, BT.1886, ACES, ACES 2, Hable, Reinhard, AgX, camera log, sRGB), "
         "clipped highlights rebuilt from what survived (partial channels, smooth sky fill, lamp and "
         "sun peaks), Highlight detail, mid-tones anchored to the SDR, master exposure. No model, no "
         "download. Diffuse white = 1.0 (203 nits)."
@@ -155,11 +162,13 @@ class RadianceSDRToHDRAnalytic:
                 "image": ("IMAGE", {"tooltip": "SDR still, batch or video frames, sRGB-encoded 0..1 "
                                                "(a ComfyUI IMAGE as decoded)."}),
                 "source_curve": (_CURVE_CHOICES, {"default": SOURCE_CURVE_LABELS[DEFAULT_SOURCE_CURVE],
-                    "tooltip": "How the SDR was made; the master is the inverse of this curve. BT.1886: graded "
-                               "and broadcast video, generated video, RUDRA's default. BT.1886 shadows: try it when "
-                               "the blacks look crushed (judge on an HDR display). ACES / Hable / AgX: CG and games "
-                               "with that tone mapper. Camera log: a log clip viewed through a LUT. Plain clip: video "
-                               "simply clipped at white."}),
+                    "tooltip": "How the SDR was made; the master is the inverse of this curve. BT.1886 shoulder: "
+                               "graded and generated video, RUDRA's default; highlights above SDR code 165 are rolled "
+                               "back out (+2 stops at white). BT.1886: hard-clipped video (phone, broadcast). BT.1886 "
+                               "shadows: when the blacks look crushed (judge on an HDR display). ACES / Hable / "
+                               "Reinhard / AgX: CG and games with that tone mapper. ACES 2: SDR from the ACES 2.0 SDR "
+                               "view (experimental: saturated highlights come out too bright). Camera log: a log clip "
+                               "viewed through a LUT. Rec.709, plain clip: reads the codes as sRGB, as Nuke does."}),
                 "strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 2.0, "step": 0.05,
                     "tooltip": "How much of the clipped-highlight fill: 0 leaves the plain inverse (a flat ceiling "
                                "where the SDR clipped), 1 is RUDRA's default. Lower it where a highlight was only "
@@ -208,6 +217,15 @@ class RadianceSDRToHDRAnalytic:
                     "tooltip": "The SDR's primaries. RUDRA makes the master in them and converts at the end, so a "
                                "Display P3 photo keeps its colours. A connected `source` decides instead."}),
                 "source": ("RUDRA_SOURCE", {"tooltip": "From ◎ Load Still (RUDRA): the still's own colour tag."}),
+                # RUDRA 1.5, appended so a saved graph keeps its widget values in place.
+                "clean_skies": ("BOOLEAN", {"default": True,
+                    "tooltip": "Smooths an 8-bit source's steps before the source curve, only where the picture moves "
+                               "by less than 1.5 codes, so skies band less and edges and texture stay. No effect on a "
+                               "10-bit, 16-bit or resized source."}),
+                "compressed_source": ("BOOLEAN", {"default": False,
+                    "tooltip": "Turn on for a JPEG, WebP, H.264 or HEVC 8-bit source: compression noise near white is "
+                               "smoothed inside the highlight fill (no speckle, no purple specks, fire keeps its hue). "
+                               "A batch also gets clean_skies' light frame-to-frame denoise, restarted at cuts."}),
             },
         }
 
@@ -215,7 +233,8 @@ class RadianceSDRToHDRAnalytic:
     def convert(self, image, source_curve, strength, clip_fill, highlight_detail, exposure_ev,
                 output_encoding, clip_peaks="", anchor=True, anchor_knee=0.9, keep_source_colour=True,
                 settle_grain=True, peak_nits=1000.0, reference_white_nits=203.0, region=None,
-                calibration=None, mask=None, source_primaries="Rec.709 / sRGB", source=None):
+                calibration=None, mask=None, source_primaries="Rec.709 / sRGB", source=None, clean_skies=True,
+                compressed_source=False):
         curve = _LABEL_TO_ID.get(source_curve, source_curve)
         peaks = parse_clip_peaks(clip_peaks)
         cal = calibration or {}
@@ -224,17 +243,25 @@ class RadianceSDRToHDRAnalytic:
             highlight_detail=float(highlight_detail), anchor=bool(anchor), anchor_knee=float(anchor_knee),
             carry_chroma=bool(keep_source_colour), settle_grain=bool(settle_grain), exposure_ev=float(exposure_ev),
             region=region, calibration=cal.get("points", ()), reference=cal.get("reference"),
+            clean_skies=bool(clean_skies), compressed_source=bool(compressed_source),
         )
         prim = (source or {}).get("primaries") or _PRIMARIES_CHOICES.get(source_primaries, "rec709")
         to709 = None if prim == "rec709" else torch.from_numpy(matrix_to_rec709(prim).astype(np.float32))
         img = image if image.dim() == 4 else image.unsqueeze(0)
         frames = img.shape[0]
         out, filled, estimated, stats, pictures = [], [], [], [], []
+        temporal = TemporalClean() if frames > 1 and clean_skies and compressed_source else None
+        thumb, eight_bit = None, 0
         bar = comfy.utils.ProgressBar(frames) if frames > 1 else None
         for i in range(frames):
             frame = img[i].float().cpu().numpy()
             opt.limit = _plane(mask, i, frame.shape[0], frame.shape[1])
-            r = analytic_master(frame[..., :3], opt)
+            eight_bit += int(is_eight_bit(frame))
+            if temporal is not None:
+                last, thumb = thumb, cut_thumb(np.rint(np.clip(frame[..., :3], 0, 1) * 255))
+                if last is not None and is_cut(last, thumb):
+                    temporal.reset()
+            r = analytic_master(frame[..., :3], opt, temporal)
             t = torch.from_numpy(r.image)
             if to709 is not None:   # the master is in the source's primaries (RUDRA): to Rec.709, then delivered
                 t = t @ to709.T
@@ -251,6 +278,11 @@ class RadianceSDRToHDRAnalytic:
             if bar is not None:
                 bar.update(1)
         report = self._report(curve, opt, stats, output_encoding)
+        report += "\nclean skies: " + ("off" if not clean_skies else f"{eight_bit} of {frames} frame(s) are 8-bit and were "
+                                       "debanded" if eight_bit else "on, nothing to do (not an 8-bit source)")
+        if compressed_source:
+            report += "\ncompressed source: noise smoothed near white" + (
+                "; frames denoised in time" if temporal is not None and eight_bit else "")
         if prim != "rec709" or source:
             report += "\nsource: " + ((source or {}).get("note") or f"{PRIMARIES_NAME[prim]}: mastered from {PRIMARIES_NAME[prim]}")
         mattes = {"frames": [r.mattes for r in stats], "encoding": output_encoding}
@@ -490,13 +522,23 @@ def _sha256_file(path: str) -> str:
 
 
 def _build_commit() -> str:
-    """The Radiance checkout's commit, as RUDRA stamps its own build; 'unknown' outside a git checkout."""
-    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    """The Radiance checkout's commit, as RUDRA stamps its own build; 'unknown' outside a git checkout.
+    Read from .git itself: no program is started."""
+    git = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), ".git")
+
+    def read(*parts):
+        with open(os.path.join(git, *parts), encoding="utf-8") as f:
+            return f.read()
     try:
-        out = subprocess.run(["git", "-C", root, "rev-parse", "--short=12", "HEAD"], capture_output=True,
-                             text=True, timeout=5)
-        return out.stdout.strip() or "unknown"
-    except Exception:
+        head = read("HEAD").strip()
+        if head.startswith("ref: "):
+            ref = head[5:]
+            try:
+                head = read(*ref.split("/")).strip()
+            except OSError:
+                head = next(line.split()[0] for line in read("packed-refs").splitlines() if line.endswith(" " + ref))
+        return head[:12] if len(head) >= 40 and set(head) <= set("0123456789abcdef") else "unknown"
+    except (OSError, StopIteration, UnicodeDecodeError):
         return "unknown"
 
 

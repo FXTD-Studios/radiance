@@ -35,8 +35,9 @@ def _sdr(name):
 def _options(o):
     o = dict(o)
     peaks = o.pop("clip_peaks", [])
+    o.setdefault("source_curve", "bt1886")     # RUDRA's default when these goldens were made
     # The goldens are the native command line's video path: canonical codes, not own codes.
-    return ra.AnalyticOptions(**o, clip_peaks=[ra.ClipPeak(*p) for p in peaks], own_codes=False)
+    return ra.AnalyticOptions(**o, clip_peaks=[ra.ClipPeak(*p) for p in peaks], own_codes=False, legacy_4_0=True)
 
 
 @pytest.mark.parametrize("case", sorted(INDEX["cases"]))
@@ -151,7 +152,8 @@ def test_node_runs_a_batch_and_reports():
         sdr, "BT.1886 (graded / broadcast video)", 1.0, True, 1.0, 0.0, "Linear (Rec.709)",
         clip_peaks='[{"x": 0.75, "y": 0.6667, "nits": 2500}]')
     assert image.shape == sdr.shape and filled.shape == sdr.shape[:3] and estimated.shape == sdr.shape[:3]
-    direct = ra.analytic_master(_sdr("synth"), ra.AnalyticOptions(clip_peaks=[ra.ClipPeak(0.75, 0.6667, 2500)]))
+    direct = ra.analytic_master(_sdr("synth"), ra.AnalyticOptions(
+        source_curve="bt1886", clip_peaks=[ra.ClipPeak(0.75, 0.6667, 2500)]))
     assert np.allclose(image[0].numpy(), direct.image, atol=1e-6)
     assert "set by clip_peaks" in report and "BT.1886" in report
     assert len(mattes["frames"]) == 2 and mattes["encoding"] == "Linear (Rec.709)"
@@ -176,7 +178,7 @@ def _stops(img, gold):
 @pytest.mark.parametrize("case", sorted(P2["cases"]))
 def test_phase2_matches_rudra_native(case):
     meta = P2["cases"][case]
-    o = dict(meta["options"])
+    o = {"source_curve": "bt1886", **meta["options"]}
     sdr = _sdr(meta["sdr"])
     if "region" in o:
         o["region"] = ra.Region(**o["region"])
@@ -184,7 +186,7 @@ def test_phase2_matches_rudra_native(case):
         o["calibration"] = [ra.CalibrationPoint(int(c), float(n)) for c, n in o["calibration"]]
     if o.pop("reference", False):
         o["reference"] = ra.fit_reference(sdr, GOLD2["reference_sunset"].astype(np.float32))
-    r = ra.analytic_master(sdr, ra.AnalyticOptions(**o, own_codes=False))
+    r = ra.analytic_master(sdr, ra.AnalyticOptions(**o, own_codes=False, legacy_4_0=True))
     err = _stops(r.image, _gold2(case))
     assert err.max() < MAX_STOPS and err.mean() < MEAN_STOPS, f"{case}: {err.max():.3f} / {err.mean():.4f} stops"
 
@@ -276,7 +278,7 @@ def test_phase2_nodes_wire_together():
     image, filled, _, report, *_ = node.convert(sdr, "BT.1886 (graded / broadcast video)", 1.0, True, 1.0, 0.0,
                                             "Linear (Rec.709)", region=region, calibration=cal, mask=mask)
     direct = ra.analytic_master(_sdr("sunset"), ra.AnalyticOptions(
-        region=region, calibration=[ra.CalibrationPoint(128, 40.0)], limit=mask[0].numpy()))
+        source_curve="bt1886", region=region, calibration=[ra.CalibrationPoint(128, 40.0)], limit=mask[0].numpy()))
     assert np.allclose(image[0].numpy(), direct.image, atol=1e-6)
     assert "region: band" in report and "calibration: 1 anchor" in report and "mask" in report
     assert not filled[0, :, 160:].any()
@@ -294,10 +296,10 @@ P3 = INDEX["phase3"]
 
 def _p3(case):
     meta = P3["cases"][case]
-    o = dict(meta["options"])
+    o = {"source_curve": "bt1886", **meta["options"]}
     if "region" in o:
         o["region"] = ra.Region(**o["region"])
-    r = ra.analytic_master(_sdr(meta["sdr"]), ra.AnalyticOptions(**o, own_codes=False))
+    r = ra.analytic_master(_sdr(meta["sdr"]), ra.AnalyticOptions(**o, own_codes=False, legacy_4_0=True))
     gen = GOLD3["generated_dark"].astype(np.float32) / 255.0 if meta["generated"] else None
     return meta, r, gen
 
@@ -434,3 +436,82 @@ def test_bt1886_reads_own_codes_as_the_video_codes_they_are():
     a = ra.analytic_master(sdr, ra.AnalyticOptions(**plain)).image.mean()
     b = ra.analytic_master(sdr, ra.AnalyticOptions(**plain, own_codes=False)).image.mean()
     assert 1.1 < np.log2(a / b) < 1.5, np.log2(a / b)
+
+
+# ── RUDRA 1.3.1 to 1.5 ──────────────────────────────────────────────────────
+GOLD15 = np.load(FIX / "golden_1_5.npz")
+P15 = INDEX["rudra_1_5"]["cases"]
+
+
+@pytest.mark.parametrize("case", sorted(P15))
+def test_matches_rudra_1_5_native(case):
+    meta = P15[case]
+    sdr = GOLD15["sdr_noisy"].astype(np.float32) / np.float32(255.0) if meta["sdr"] == "noisy" else _sdr(meta["sdr"])
+    r = ra.analytic_master(sdr, ra.AnalyticOptions(**meta["options"]))
+    err = _stops(r.image, GOLD15[f"lin_{case}"].astype(np.float32) / 1024.0)
+    # Measured: worst pixel 0.025 stops, worst case mean 0.0004.
+    assert err.max() < 0.04 and err.mean() < 0.001, f"{case}: {err.max():.3f} / {err.mean():.5f} stops"
+    assert r.info.partial_pct == pytest.approx(meta["partial_pct"], abs=1e-3)
+    assert r.info.full_pct == pytest.approx(meta["full_pct"], abs=1e-3)
+
+
+def test_the_master_keeps_the_sdrs_saturation_under_bt1886():
+    """RUDRA 1.3.1: the colour follows the Source curve, as the level does (it was read as sRGB)."""
+    codes = np.tile(np.array([60, 40, 30], np.float32) / 255.0, (16, 16, 1))
+    want = codes[0, 0] ** 2.4                                      # the SDR as a BT.1886 display shows it
+    ratio = lambda v: float(v.max() / v.min())  # noqa: E731
+    new = ra.analytic_master(codes, ra.AnalyticOptions(source_curve="bt1886")).image[0, 0]
+    old = ra.analytic_master(codes, ra.AnalyticOptions(source_curve="bt1886", legacy_4_0=True)).image[0, 0]
+    assert ratio(new) == pytest.approx(ratio(want), rel=0.02)
+    assert ratio(old) < 0.8 * ratio(want)
+
+
+def test_the_shoulder_is_bt1886_below_code_165_and_two_stops_up_at_white():
+    ramp = np.repeat((np.arange(256, dtype=np.float32) / 255)[:, None], 3, 1)
+    a = ra.baseline_network(ramp, "bt1886", own_codes=True)[:, 0]
+    b = ra.baseline_network(ramp, "bt1886_shoulder", own_codes=True)[:, 0]
+    d = np.log2(b[1:] / a[1:])
+    assert np.abs(d[:164]).max() < 1e-4 and 1.8 < d[-1] < 2.05
+    assert d[241] == pytest.approx(1.25, abs=0.03) and d[199] == pytest.approx(0.12, abs=0.03)
+
+
+def test_clean_skies_smooths_steps_keeps_edges_and_leaves_deeper_sources():
+    y = np.linspace(100, 104, 400)
+    sky = np.repeat(np.repeat(np.rint(y)[None, :, None], 40, 0), 3, 2).astype(np.float32) / np.float32(255)
+    out = ra.deband_sdr(sky)
+    assert len(np.unique(out[20, :, 0])) > 4 * len(np.unique(sky[20, :, 0]))
+    assert np.abs(out - sky).max() < 1.0 / 255
+    edge = np.zeros((40, 400, 3), np.float32)
+    edge[:, 200:] = 200 / np.float32(255)
+    assert np.allclose(ra.deband_sdr(edge), edge, atol=1e-7)
+    assert ra.is_eight_bit(sky) and not ra.is_eight_bit(sky + np.float32(0.0007))
+    deep = sky + np.float32(0.0007)
+    on, off = (ra.analytic_master(deep, ra.AnalyticOptions(clean_skies=v)).image for v in (True, False))
+    assert np.array_equal(on, off)
+
+
+def test_the_temporal_clean_calms_noise_and_restarts():
+    t = ra.TemporalClean()
+    a, b = np.full((4, 4, 3), 0.5, np.float32), np.full((4, 4, 3), 0.5 + 1 / 255, np.float32)
+    assert np.array_equal(t.apply(a), a)
+    assert 0.5 < float(t.apply(b).mean()) < 0.5 + 1 / 255
+    t.reset()
+    assert np.array_equal(t.apply(b), b)
+
+
+@pytest.mark.skipif(_real_torch() is None, reason="needs real torch")
+def test_node_defaults_are_rudras_and_old_graphs_still_load():
+    torch = _real_torch()
+    from radiance.nodes.hdr.rudra_analytic import RadianceSDRToHDRAnalytic as Node
+    inputs = Node.INPUT_TYPES()
+    choices, cfg = inputs["required"]["source_curve"]
+    assert cfg["default"] == ra.SOURCE_CURVE_LABELS["bt1886_shoulder"]
+    for saved in ("BT.1886 (graded / broadcast video)", "BT.1886 shadows (real HDR blacks)",
+                  "ACES (CG / games, ACES tone map)", "Filmic (Hable)", "AgX", "Camera log through a LUT",
+                  "Rec.709, plain clip"):
+        assert saved in choices, "a 4.0 graph holds this label"
+    assert list(inputs["optional"])[-2:] == ["clean_skies", "compressed_source"], "appended: saved values stay in place"
+    noisy = GOLD15["sdr_noisy"].astype(np.float32) / np.float32(255.0)
+    img = torch.from_numpy(np.stack([noisy, noisy]))
+    out = Node().convert(img, cfg["default"], 1.0, True, 1.0, 0.0, "Linear (Rec.709)", compressed_source=True)
+    assert "2 of 2 frame(s) are 8-bit" in out[3] and "denoised in time" in out[3]

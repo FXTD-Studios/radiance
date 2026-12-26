@@ -43,6 +43,16 @@ tools/check_mojibake.py
 tools/check_release_ready.py
 tools/gpu_acceptance.py
 tools/build_node_reference.py
+tools/build_model_catalog.py
+tools/pin_models.py
+# Model training is run from a git checkout, never by ComfyUI.
+scripts/training/
+# Checks libraries and fetches a model at install time. Manager installs the
+# requirements itself, and the nodes fetch the model on first use, so a Registry
+# install runs nothing of ours.
+install.py
+# OpenColorIO's Node.js build: only the JS tests load it (js/vendor/ocio/index.js).
+js/vendor/ocio/ocio-wasm.node.js
 
 # ── Repository documentation ────────────────────────────────────────────────
 # Node descriptions and input tooltips ship inside the package and ComfyUI

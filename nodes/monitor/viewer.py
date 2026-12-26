@@ -173,7 +173,8 @@ def _fp_tensor(value: Any) -> Any:
     if isinstance(value, torch.Tensor):
         flat = value.detach().reshape(-1)
         step = max(1, flat.numel() // 65536)
-        sample = flat[::step].double()
+        sample = flat[::step]
+        sample = (sample.cpu() if sample.device.type == "mps" else sample).double()   # Metal has no float64
         return (tuple(value.shape), str(value.dtype), round(float(sample.sum()), 6),
                 round(float(sample.abs().sum()), 6))
     return repr(value)
