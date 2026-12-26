@@ -43,10 +43,12 @@ which takes fixes only). Fixes made on `release/4.0` are merged forward into it.
     stretches them into bands. A 10-bit, 16-bit or resized source is untouched.
   - The highlight fill now lifts the Source curve's own baseline, takes no colour
     from a much darker room beside a window, and holds a partly clipped speck to
-    its own band. `AnalyticOptions(legacy_4_0=True)` in Python makes 4.0's master.
+    its own band. In Python, `AnalyticOptions(source_curve="bt1886",
+    legacy_4_0=True)` makes 4.0's default master; for another one, give its own curve.
 - **AI Fill Re-render starts at 20 steps** (30 before), as RUDRA 1.5 does: about a
   quarter faster.
-- **AI fill prompts:** a region prompt at strength 1 drives the fill in one pass
+- **AI fill prompts:** a region prompt at strength 1, with no other region to fill,
+  drives the fill in one pass
   (RUDRA 1.3.2), so it costs no more time than no prompt, and the fill moves very
   slightly. RUDRA Fill Prompt's presets describe more of the area and end with the
   words the LoRA was trained under; a new prompt is embedded once more.

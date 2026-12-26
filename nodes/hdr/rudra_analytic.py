@@ -521,22 +521,33 @@ def _sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
-def _build_commit() -> str:
+def _build_commit(root: str = "") -> str:
     """The Radiance checkout's commit, as RUDRA stamps its own build; 'unknown' outside a git checkout.
-    Read from .git itself: no program is started."""
-    git = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), ".git")
+    Read from .git itself (a folder, or a worktree's or submodule's pointer file): no program is started."""
+    git = os.path.join(root or os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), ".git")
 
-    def read(*parts):
-        with open(os.path.join(git, *parts), encoding="utf-8") as f:
-            return f.read()
+    def read(folder, name):
+        with open(os.path.join(folder, *name.split("/")), encoding="utf-8") as f:
+            return f.read().strip()
     try:
-        head = read("HEAD").strip()
+        if os.path.isfile(git):                                  # "gitdir: <path>", relative to the checkout
+            pointer = read(os.path.dirname(git), ".git")
+            git = os.path.normpath(os.path.join(os.path.dirname(git), pointer.partition("gitdir:")[2].strip()))
+        try:                                                     # a worktree keeps its branches in the main .git
+            shared = os.path.normpath(os.path.join(git, read(git, "commondir")))
+        except OSError:
+            shared = git
+        head = read(git, "HEAD")
         if head.startswith("ref: "):
             ref = head[5:]
-            try:
-                head = read(*ref.split("/")).strip()
-            except OSError:
-                head = next(line.split()[0] for line in read("packed-refs").splitlines() if line.endswith(" " + ref))
+            for folder in (git, shared):
+                try:
+                    head = read(folder, ref)
+                    break
+                except OSError:
+                    continue
+            else:
+                head = next(x.split()[0] for x in read(shared, "packed-refs").splitlines() if x.endswith(" " + ref))
         return head[:12] if len(head) >= 40 and set(head) <= set("0123456789abcdef") else "unknown"
     except (OSError, StopIteration, UnicodeDecodeError):
         return "unknown"

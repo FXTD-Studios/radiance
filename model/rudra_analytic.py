@@ -1347,6 +1347,8 @@ def analytic_master(sdr: np.ndarray, opt: AnalyticOptions = AnalyticOptions(),
         sdr = deband_sdr(sdr)
         if temporal is not None:
             sdr = temporal.apply(sdr)
+    elif temporal is not None:
+        temporal.reset()                # a frame it did not clean: the next one starts again, never across the gap
     hue_keep = opt.shoulder_hue_keep and not opt.legacy_4_0
     extra, note = curve_correction(opt)
     fields, info = clip_fill(sdr, opt.clip_peaks, opt.highlight_detail, opt.clip_fill, opt.tuning)

@@ -80,7 +80,8 @@ def test_a_cut_starts_a_new_fill(monkeypatch):
         calls.append(len(masters))
         frames = [{"frame": i} for i in range(len(masters))]
         st = {"frames": len(masters), "windows": 1, "generated_pixels": 10, "fill_flicker_p95_ev": 0.05 * len(calls),
-              "fill_flicker_pass": len(calls) == 1, "fill_stripes_max_stops": None, "fill_stripes_pass": None}
+              "fill_flicker_pass": len(calls) == 1, "fill_stripes_max_stops": None, "fill_stripes_pass": None,
+              "settled_pixels": 7 * (len(calls) - 1)}
         return masters, [np.zeros(m.shape[:2]) for m in masters], {"stats": st, "frames": frames}
     monkeypatch.setattr(g, "fill_shot", fake)
     masters = [np.ones((48, 64, 3), np.float32)] * 5
@@ -89,6 +90,7 @@ def test_a_cut_starts_a_new_fill(monkeypatch):
     assert calls == [2, 3] and len(outs) == len(alphas) == 5
     assert [f["frame"] for f in rep["frames"]] == [0, 1, 2, 3, 4]
     st = rep["stats"]
+    assert st["settled_pixels"] == 7
     assert st["frames"] == 5 and st["generated_pixels"] == 20 and st["shots"] == [[0, 2], [2, 5]]
     assert st["fill_flicker_p95_ev"] == pytest.approx(0.1) and st["fill_flicker_pass"] is False, "the worst shot's"
 
@@ -142,13 +144,33 @@ def test_one_region_prompt_takes_one_pass(mode, strength, per_step):
     steps = types.SimpleNamespace(timesteps=torch.arange(3), set_timesteps=lambda *a, **k: None,
                                   step=lambda eps, t, x, return_dict: (x,))
     m.scheduler, used = steps, []
-    m._region_weights = lambda masks, shape: {"highlight": torch.ones(shape)}
+    m._region_weights = lambda masks, shape: {"highlight": torch.ones(shape), "shadow": torch.zeros(shape)}
     m._predict = lambda x, t, embeds, ctx, scale: used.append(embeds) or torch.zeros_like(x)
     s = g.FillSettings(steps=3, prompt_highlight="sky", prompt_pass=mode, prompt_strength=strength)
     m.denoise(torch.zeros(1, 96, 1, 4, 4), s, {"highlight": None})
     assert len(used) == 3 * per_step
     if per_step == 1:
         assert set(used) == {"sky"}
+
+
+def test_a_highlight_prompt_never_reaches_a_shadow_fill_without_a_prompt():
+    m = object.__new__(g.WanFill)
+    m.device, m.dtype = torch.device("cpu"), torch.float32
+    m.transformer = types.SimpleNamespace(config=types.SimpleNamespace(vace_layers=[0], in_channels=16))
+    m.prompts = types.SimpleNamespace(get=lambda text: text)
+    steps = []
+    m.scheduler = types.SimpleNamespace(timesteps=torch.arange(1), set_timesteps=lambda *a, **k: None,
+                                        step=lambda eps, t, x, return_dict: steps.append(eps) or (x,))
+
+    def halves(masks, shape):
+        high, low = torch.zeros(shape), torch.zeros(shape)
+        high[..., :2, :], low[..., 2:, :] = 1, 1
+        return {"highlight": high, "shadow": low}
+    m._region_weights = halves
+    m._predict = lambda x, t, embeds, ctx, scale: torch.full_like(x, 1.0 if embeds == "sky" else 0.0)
+    m.denoise(torch.zeros(1, 96, 1, 4, 4), g.FillSettings(steps=1, prompt_highlight="sky", prompt_pass="single"), {"x": 1})
+    assert (steps[0][..., :2, :] == 1).all(), "the highlights follow their prompt"
+    assert (steps[0][..., 2:, :] == 0).all(), "the shadows keep the base prompt"
 
 
 def test_every_preset_ends_with_the_words_the_lora_was_trained_under():

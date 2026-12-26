@@ -515,3 +515,34 @@ def test_node_defaults_are_rudras_and_old_graphs_still_load():
     img = torch.from_numpy(np.stack([noisy, noisy]))
     out = Node().convert(img, cfg["default"], 1.0, True, 1.0, 0.0, "Linear (Rec.709)", compressed_source=True)
     assert "2 of 2 frame(s) are 8-bit" in out[3] and "denoised in time" in out[3]
+
+
+def test_the_temporal_clean_does_not_reach_across_a_frame_it_skipped():
+    flat = lambda code: np.full((8, 8, 3), code / 255, np.float32)  # noqa: E731
+    t = ra.TemporalClean()
+    for code in (100, 102.5):                       # the second is no 8-bit code: not cleaned
+        ra.analytic_master(flat(code), ra.AnalyticOptions(), t)
+    after = ra.analytic_master(flat(101), ra.AnalyticOptions(), t).image
+    assert np.array_equal(after, ra.analytic_master(flat(101), ra.AnalyticOptions()).image)
+
+
+@pytest.mark.skipif(_real_torch() is None, reason="needs real torch")
+def test_the_build_commit_is_read_from_a_checkout_a_worktree_and_packed_refs(tmp_path):
+    from radiance.nodes.hdr.rudra_analytic import _build_commit
+    sha = "0123456789abcdef0123456789abcdef01234567"
+    main, tree = tmp_path / "main", tmp_path / "tree"
+    (main / ".git" / "refs" / "heads").mkdir(parents=True)
+    (main / ".git" / "HEAD").write_text("ref: refs/heads/dev\n")
+    (main / ".git" / "refs" / "heads" / "dev").write_text(sha + "\n")
+    assert _build_commit(str(main)) == sha[:12]
+    (main / ".git" / "refs" / "heads" / "dev").unlink()
+    (main / ".git" / "packed-refs").write_text(f"# pack-refs\n{sha} refs/heads/dev\n")
+    assert _build_commit(str(main)) == sha[:12]
+    private = main / ".git" / "worktrees" / "tree"
+    private.mkdir(parents=True)
+    tree.mkdir()
+    (private / "HEAD").write_text("ref: refs/heads/dev\n")
+    (private / "commondir").write_text("../..\n")
+    (tree / ".git").write_text(f"gitdir: {private}\n")
+    assert _build_commit(str(tree)) == sha[:12]
+    assert _build_commit(str(tmp_path)) == "unknown"

@@ -1059,7 +1059,11 @@ class WanFill:
             if s.prompt_pass not in PROMPT_PASSES:
                 raise ValueError(f"prompt_pass must be one of {', '.join(PROMPT_PASSES)}")
             drive = base
-            if s.prompt_pass == "single" and len(regions) == 1 and s.prompt_strength == 1.0:
+            # One pass only when nothing else is filled: another region (shadows without a prompt of their own)
+            # keeps the base prompt, which takes the blend.
+            filled = [w for w in weights.values() if w.any()]
+            if (s.prompt_pass == "single" and len(regions) == 1 and s.prompt_strength == 1.0
+                    and len(filled) == 1):
                 drive, regions = regions[0][1], []
             self.scheduler.set_timesteps(s.steps, device=self.device)
             for i, t in enumerate(self.scheduler.timesteps):
@@ -1597,6 +1601,8 @@ def _join_reports(reports: List[dict], shots: List[Tuple[int, int]], size: int) 
     for k in ("frames", "windows", "generated_pixels", "region_pixels", "windows_generated", "flagged_frames",
               "fallback_frames", "fallback_regions", "fill_regions", "fill_flicker_pixels", "fill_stripes_frames"):
         st[k] = sum(int(p.get(k) or 0) for p in parts)
+    if "settled_pixels" in st:
+        st["settled_pixels"] = sum(int(p.get("settled_pixels") or 0) for p in parts)
     st["generated_fraction"] = st["generated_pixels"] / float(max(1, st["frames"] * size))
     for key, passed in (("fill_flicker_p95_ev", "fill_flicker_pass"), ("fill_stripes_max_stops", "fill_stripes_pass")):
         i = max(range(len(parts)), key=lambda j: -1.0 if parts[j].get(key) is None else parts[j][key])
